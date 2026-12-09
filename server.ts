@@ -12,6 +12,32 @@ import * as wanakana from 'wanakana';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 
 const execFileAsync = promisify(execFile);
+
+function getFfmpegBinaryPath(): string {
+  const exeName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  const resPath = typeof (process as any).resourcesPath === 'string' ? (process as any).resourcesPath : '';
+  const selfDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    process.env.FFMPEG_PATH || '',
+    resPath ? path.join(resPath, 'bin', exeName) : '',
+    resPath ? path.join(resPath, exeName) : '',
+    resPath ? path.join(resPath, 'app.asar.unpacked', 'node_modules', 'ffmpeg-static', exeName) : '',
+    process.env.PORTABLE_EXECUTABLE_DIR ? path.join(process.env.PORTABLE_EXECUTABLE_DIR, exeName) : '',
+    process.versions?.electron ? path.join(path.dirname(process.execPath), exeName) : '',
+    path.join(selfDir, 'bin', exeName),
+    path.join(process.cwd(), 'dist-electron', 'bin', exeName),
+    path.join(process.cwd(), 'node_modules', 'ffmpeg-static', exeName),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // Ignore unreadable candidate
+    }
+  }
+  return 'ffmpeg';
+}
 import {
   offlineTranslateWord,
   segmentJapaneseText,
@@ -33,10 +59,33 @@ import {
   HelloProWikiLyricsResult,
 } from './src/utils/helloProLyricsWiki';
 
-dotenv.config();
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+function resolvePortableEnvPaths(): string[] {
+  const candidates = [
+    process.env.PORTABLE_ENV_PATH || '',
+    process.env.PORTABLE_EXECUTABLE_DIR ? path.join(process.env.PORTABLE_EXECUTABLE_DIR, '.env') : '',
+    process.versions?.electron ? path.join(path.dirname(process.execPath), '.env') : '',
+    path.join(process.cwd(), '.env'),
+  ];
+  return Array.from(new Set(candidates.map((p) => p.trim()).filter(Boolean)));
+}
+
+function loadPortableEnv(): void {
+  dotenv.config();
+  for (const envPath of resolvePortableEnvPaths()) {
+    try {
+      if (fs.existsSync(envPath)) {
+        dotenv.config({ path: envPath, override: true });
+      }
+    } catch {
+      // Ignore unreadable env candidate
+    }
+  }
+}
+
+loadPortableEnv();
 
 const app = express();
 const PORT = process.env.NODE_ENV === 'production' ? (Number(process.env.PORT) || 3000) : 3000;
@@ -45,14 +94,32 @@ const PORT = process.env.NODE_ENV === 'production' ? (Number(process.env.PORT) |
 app.use(express.json({ limit: '100mb' }));
 app.use(express.urlencoded({ limit: '100mb', extended: true }));
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
+let cachedAiKey = '';
+let cachedAiInstance: GoogleGenAI | null = null;
+
+function getAiClient(): GoogleGenAI {
+  loadPortableEnv();
+  const key = (process.env.GEMINI_API_KEY || '').trim();
+  if (!cachedAiInstance || cachedAiKey !== key) {
+    cachedAiKey = key;
+    cachedAiInstance = new GoogleGenAI({
+      apiKey: key || undefined,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedAiInstance;
+}
+
+const ai = {
+  models: {
+    generateContent: (...args: Parameters<GoogleGenAI['models']['generateContent']>) =>
+      getAiClient().models.generateContent(...args),
   },
-});
+};
 
 function isFatalApiError(err: any): boolean {
   const msg = String(err?.message || '').toLowerCase();
@@ -1170,7 +1237,7 @@ async function extractYouTubeAudioOnly(
     await fs.promises.writeFile(inPath, rawBuffer);
     const bitrate = (pickedStream.durationSec || hintDurationSec) > 300 ? '48k' : '64k';
     await execFileAsync(
-      'ffmpeg',
+      getFfmpegBinaryPath(),
       ['-y', '-i', inPath, '-vn', '-ac', '1', '-ar', '22050', '-b:a', bitrate, '-f', 'mp3', outPath],
       { timeout: 15000 }
     );
@@ -1586,7 +1653,7 @@ ${JSON.stringify(pass1Input)}`;
         sliceCleanupPaths.push(slicePath);
         try {
           await execFileAsync(
-            'ffmpeg',
+            getFfmpegBinaryPath(),
             ['-y', '-ss', String(sliceStart), '-t', String(sliceDur), '-i', inlineTmpAudioPath, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'mp3', slicePath],
             { timeout: 8000 }
           );
@@ -2028,7 +2095,7 @@ app.post('/api/transcribe-song', async (req, res) => {
       try {
         await fs.promises.writeFile(tmpIn, Buffer.from(cleanBase64, 'base64'));
         await execFileAsync(
-          'ffmpeg',
+          getFfmpegBinaryPath(),
           ['-y', '-i', tmpIn, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'mp3', tmpOut],
           { timeout: 15000 }
         );
@@ -2221,7 +2288,12 @@ ${referenceLines.map((rl, idx) => `[${idx}] ${rl}`).join('\n')}`
           required: ['lines'],
         };
 
-    if (!parsed) for (const cfgEntry of candidateModels) {
+    loadPortableEnv();
+    if (!parsed && !process.env.GEMINI_API_KEY) {
+      lastError = new Error('GEMINI_API_KEY is not configured. Please add GEMINI_API_KEY in .env (next to the app .exe or in Vercel Environment Variables).');
+    }
+
+    if (!parsed && process.env.GEMINI_API_KEY) for (const cfgEntry of candidateModels) {
       try {
         console.log(`Attempting audio transcription Pass-1 with model: ${cfgEntry.model}`);
         const modelConfig: any = {
@@ -5149,7 +5221,16 @@ let kuromojiTokenizerPromise: Promise<kuromoji.Tokenizer<kuromoji.IpadicFeatures
 
 function getKuromojiTokenizer(): Promise<kuromoji.Tokenizer<kuromoji.IpadicFeatures> | null> {
   if (!kuromojiTokenizerPromise) {
-    const dicPath = path.join(__dirname, 'node_modules/kuromoji/dict');
+    const resPath = typeof (process as any).resourcesPath === 'string' ? (process as any).resourcesPath : '';
+    const candidateDictDirs = [
+      process.env.KUROMOJI_DICT_DIR || '',
+      resPath ? path.join(resPath, 'kuromoji/dict') : '',
+      resPath ? path.join(resPath, 'app.asar.unpacked/node_modules/kuromoji/dict') : '',
+      path.join(process.cwd(), 'node_modules/kuromoji/dict'),
+      path.join(__dirname, 'node_modules/kuromoji/dict'),
+      path.join(__dirname, '../node_modules/kuromoji/dict'),
+    ].filter(Boolean);
+    const dicPath = candidateDictDirs.find((dir) => fs.existsSync(dir)) || candidateDictDirs[0];
     kuromojiTokenizerPromise = new Promise((resolve) => {
       kuromoji.builder({ dicPath }).build((err, tokenizer) => {
         if (err) {
@@ -6877,7 +6958,7 @@ app.get('/api/audio-waveform', async (req, res) => {
       const audioBuf = Buffer.from(audioData.base64, 'base64');
       await fs.promises.writeFile(inPath, audioBuf);
       await execFileAsync(
-        'ffmpeg',
+        getFfmpegBinaryPath(),
         ['-y', '-i', inPath, '-vn', '-ac', '1', '-ar', '8000', '-f', 'f32le', outPath],
         { timeout: 14000 }
       );
@@ -10089,8 +10170,10 @@ app.get('/api/search-open-lyrics', async (req, res) => {
 });
 
 // Start server with Vite middleware in dev or static files in prod
-async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+async function startServer(overridePort?: number): Promise<{ server: import('http').Server; port: number }> {
+  const isElectron = process.env.IS_ELECTRON_APP === '1';
+
+  if (process.env.NODE_ENV !== 'production' && !isElectron) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -10098,15 +10181,60 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (req, res) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+    const resPath = typeof (process as any).resourcesPath === 'string' ? (process as any).resourcesPath : '';
+    const candidateDistDirs = [
+      process.env.KARAOKE_DIST_DIR || '',
+      resPath ? path.join(resPath, 'dist') : '',
+      path.resolve(__dirname, 'dist'),
+      path.resolve(__dirname, '../dist'),
+      path.resolve(process.cwd(), 'dist'),
+    ].filter(Boolean);
+    const resolvedDistDir =
+      candidateDistDirs.find((dir) => fs.existsSync(path.join(dir, 'index.html'))) ||
+      path.resolve(__dirname, 'dist');
+
+    app.use(express.static(resolvedDistDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(resolvedDistDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server listening on http://0.0.0.0:${PORT}`);
+  const targetHost = isElectron ? '127.0.0.1' : '0.0.0.0';
+  const targetPort = typeof overridePort === 'number' ? overridePort : PORT;
+
+  return await new Promise((resolve, reject) => {
+    const bindPort = (portToTry: number, allowFallbackToZero: boolean) => {
+      const server = app.listen(portToTry, targetHost, () => {
+        const addr = server.address();
+        const boundPort = typeof addr === 'object' && addr ? addr.port : portToTry;
+        console.log(`Server listening on http://${targetHost}:${boundPort}`);
+        resolve({ server, port: boundPort });
+      });
+      server.once('error', (err: any) => {
+        if (allowFallbackToZero && err && err.code === 'EADDRINUSE') {
+          console.warn(`Port ${portToTry} already in use; switching to an automatic free port.`);
+          bindPort(0, false);
+          return;
+        }
+        reject(err);
+      });
+    };
+    bindPort(targetPort, isElectron || targetPort !== 0);
   });
 }
 
-startServer();
+const isVercelServerless = Boolean(
+  process.env.VERCEL ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.NOW_REGION
+);
+const isElectronMainControlled = process.env.IS_ELECTRON_APP === '1';
+
+if (!isVercelServerless && !isElectronMainControlled) {
+  startServer();
+}
+
+export { app, startServer };
+export default app;
+
+

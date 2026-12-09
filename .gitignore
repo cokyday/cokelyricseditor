@@ -1,6 +1,8 @@
 node_modules/
 build/
 dist/
+dist-electron/
+dist-desktop/
 coverage/
 .DS_Store
 *.log

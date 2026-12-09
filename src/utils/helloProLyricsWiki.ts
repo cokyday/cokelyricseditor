@@ -1444,6 +1444,41 @@ export function parseHelloProWikiHtml(
   };
 }
 
+async function fetchFandomApiJson(url: string, timeoutMs: number): Promise<any | null> {
+  const attempts: Array<Record<string, string>> = [
+    {
+      'User-Agent':
+        'Mozilla/5.0 (compatible; CokeLyricsSync/1.0; +https://helloprolyrics.fandom.com)',
+      Accept: 'application/json',
+      'Accept-Language': 'en-US,en;q=0.9,ja;q=0.8',
+    },
+    {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      Accept: 'application/json, text/plain, */*',
+      'Accept-Language': 'en-US,en;q=0.9,ja;q=0.8',
+    },
+  ];
+  for (const headers of attempts) {
+    try {
+      const res = await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.ok) {
+        const json = await res.json().catch(() => null);
+        if (json) return json;
+      }
+      if (res.status !== 403 && res.status !== 429 && res.status < 500) {
+        return null;
+      }
+    } catch {
+      // retry next UA / timeout
+    }
+  }
+  return null;
+}
+
 async function fetchAndParseHelloProPage(pageTitle: string): Promise<HelloProWikiLyricsResult | null> {
   const cacheKey = pageTitle.trim().toLowerCase();
   const cached = wikiPageCache.get(cacheKey);
@@ -1455,20 +1490,10 @@ async function fetchAndParseHelloProPage(pageTitle: string): Promise<HelloProWik
   }
 
   try {
-    const res = await fetch(
+    const json = await fetchFandomApiJson(
       `${WIKI_API_BASE}?action=parse&page=${encodeURIComponent(pageTitle)}&prop=text&redirects=1&format=json`,
-      {
-        headers: {
-          'User-Agent': 'CokeLyricsSync/1.0 (https://helloprolyrics.fandom.com lookup)',
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(6000),
-      }
+      6500
     );
-    if (!res.ok) {
-      return null;
-    }
-    const json = await res.json().catch(() => null);
     const html = json?.parse?.text?.['*'];
     const resolvedTitle = String(json?.parse?.title || pageTitle).trim();
     if (typeof html !== 'string' || !html) {
@@ -1487,18 +1512,10 @@ async function searchHelloProWikiTitles(query: string, limit = 7): Promise<strin
   const clean = (query || '').trim();
   if (clean.length < 2) return [];
   try {
-    const res = await fetch(
+    const json = await fetchFandomApiJson(
       `${WIKI_API_BASE}?action=query&list=search&srsearch=${encodeURIComponent(clean)}&srnamespace=0&srlimit=${limit}&format=json`,
-      {
-        headers: {
-          'User-Agent': 'CokeLyricsSync/1.0 (https://helloprolyrics.fandom.com search)',
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(5200),
-      }
+      5800
     );
-    if (!res.ok) return [];
-    const json = await res.json().catch(() => null);
     const list = Array.isArray(json?.query?.search) ? json.query.search : [];
     return list
       .map((item: any) => String(item?.title || '').trim())

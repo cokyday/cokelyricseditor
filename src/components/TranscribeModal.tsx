@@ -2306,23 +2306,7 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
         };
         importedRichCuesRef.current = null;
 
-        const hasColors = Boolean(nextColorState?.hasColors);
-        const hasInst = Boolean(
-          normalizedNative.song.instrumentalYoutubeVideoId ||
-            normalizedNative.song.instrumentalAudioFileName
-        );
-        const infoParts = [
-          hasColors ? 'member lyric colors preserved' : null,
-          hasInst
-            ? `instrumental preserved (${normalizedNative.song.instrumentalAudioFileName || normalizedNative.song.instrumentalYoutubeVideoId})`
-            : null,
-          file
-            ? 'active offline audio prioritized (JSON YouTube link ignored)'
-            : detectedLink
-              ? 'active link prioritized over JSON link'
-              : null,
-        ].filter(Boolean);
-        nextNotice = `Project "${picked.name}" imported (${normalizedNative.song.lines.length} lines${infoParts.length > 0 ? `: ${infoParts.join(', ')}` : ''}).`;
+        nextNotice = `Project "${picked.name}" imported (${normalizedNative.song.lines.length} lines)`;
       } else {
         importedRichCuesRef.current = null;
       }
@@ -4436,7 +4420,7 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
                               ) : (
                                 <Sparkles className="w-3 h-3 shrink-0" />
                               )}
-                              <span>Sync Official Wiki Lyrics + Colors</span>
+                              <span>Sync Fandom Wiki Lyrics + Colors</span>
                             </button>
                             <button
                               type="button"

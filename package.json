@@ -3,13 +3,16 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
     "start": "tsx server.ts",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "rm -rf dist dist-electron dist-desktop server.js",
+    "lint": "tsc --noEmit",
+    "build:desktop": "vite build && node scripts/build-desktop.mjs",
+    "build:exe": "npm run build:desktop && electron-builder --config electron-builder.yml --win portable"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

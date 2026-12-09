@@ -461,9 +461,10 @@ export function generateSyntheticPeaks(count: number = 200): number[] {
 /**
  * Converts an AudioBuffer into standard 16-bit PCM WAV Blob
  */
-export function audioBufferToWavBlob(buffer: AudioBuffer): Blob {
+export function audioBufferToWavBlob(buffer: AudioBuffer, bitsPerSample: 16 | 8 = 16): Blob {
   const numOfChan = buffer.numberOfChannels;
-  const length = buffer.length * numOfChan * 2 + 44;
+  const bytesPerSample = bitsPerSample === 8 ? 1 : 2;
+  const length = buffer.length * numOfChan * bytesPerSample + 44;
   const out = new DataView(new ArrayBuffer(length));
   const channels: Float32Array[] = [];
   const sampleRate = buffer.sampleRate;
@@ -489,9 +490,9 @@ export function audioBufferToWavBlob(buffer: AudioBuffer): Blob {
   setUint16(1); // PCM format
   setUint16(numOfChan);
   setUint32(sampleRate);
-  setUint32(sampleRate * 2 * numOfChan); // byte rate
-  setUint16(numOfChan * 2); // block align
-  setUint16(16); // bits per sample
+  setUint32(sampleRate * bytesPerSample * numOfChan); // byte rate
+  setUint16(numOfChan * bytesPerSample); // block align
+  setUint16(bitsPerSample); // bits per sample
   out.setUint8(pos++, 0x64); out.setUint8(pos++, 0x61); out.setUint8(pos++, 0x74); out.setUint8(pos++, 0x61); // "data"
   setUint32(length - pos - 4); // data chunk length
 
@@ -501,10 +502,15 @@ export function audioBufferToWavBlob(buffer: AudioBuffer): Blob {
 
   while (offset < buffer.length) {
     for (let i = 0; i < numOfChan; i++) {
-      let sample = Math.max(-1, Math.min(1, channels[i][offset]));
-      sample = (0.5 + sample < 0 ? sample * 32768 : sample * 32767) | 0;
-      out.setInt16(pos, sample, true);
-      pos += 2;
+      const sample = Math.max(-1, Math.min(1, channels[i][offset]));
+      if (bitsPerSample === 8) {
+        out.setUint8(pos, Math.max(0, Math.min(255, Math.round((sample + 1) * 127.5))));
+        pos += 1;
+      } else {
+        const pcm16 = (0.5 + sample < 0 ? sample * 32768 : sample * 32767) | 0;
+        out.setInt16(pos, pcm16, true);
+        pos += 2;
+      }
     }
     offset++;
   }
@@ -514,16 +520,17 @@ export function audioBufferToWavBlob(buffer: AudioBuffer): Blob {
 
 /**
  * Optimizes an AudioBuffer for high-fidelity Japanese speech & vocal transcription:
- * Resamples to 24kHz mono 16-bit WAV (preserving full vocal formants, sibilants, and consonants
- * while maintaining a compact payload safely within cloud limits).
+ * Resamples mono WAV (adapting sample rate / bit depth on longer tracks so base64 JSON stays safely under 4.5MB Vercel serverless limits).
  */
 export async function prepareOptimizedAudioPayload(
   file: File,
   audioBuffer: AudioBuffer,
   targetSampleRate: number = 24000
 ): Promise<{ base64: string; mimeType: string }> {
-  // If the file is already a lightweight MP3/M4A/OGG under 7MB, send directly
-  if (file.size <= 7 * 1024 * 1024 && (
+  const MAX_SAFE_RAW_BYTES = 2_850_000;
+
+  // If the file is already a lightweight MP3/M4A/OGG safely under ~2.85MB (~3.8MB base64), send directly
+  if (file.size <= MAX_SAFE_RAW_BYTES && (
     file.type.includes('mp3') || 
     file.type.includes('mpeg') || 
     file.type.includes('m4a') || 
@@ -536,12 +543,20 @@ export async function prepareOptimizedAudioPayload(
     };
   }
 
-  // Otherwise downsample to 16kHz mono WAV using OfflineAudioContext
+  // Otherwise downsample mono WAV proportionally so JSON payload fits Vercel 4.5MB limits cleanly
   try {
+    const durationSec = Math.max(1, audioBuffer.duration || 1);
+    const maxRate16Bit = Math.floor(MAX_SAFE_RAW_BYTES / (durationSec * 2));
+    const use8Bit = maxRate16Bit < 12000;
+    const bitsPerSample: 16 | 8 = use8Bit ? 8 : 16;
+    const chosenRate = use8Bit
+      ? Math.max(8000, Math.min(16000, Math.floor(MAX_SAFE_RAW_BYTES / durationSec)))
+      : Math.max(12000, Math.min(targetSampleRate, maxRate16Bit));
+
     const offlineCtx = new (window.OfflineAudioContext || (window as any).webkitOfflineAudioContext)(
       1,
-      Math.ceil(audioBuffer.duration * targetSampleRate),
-      targetSampleRate
+      Math.ceil(durationSec * chosenRate),
+      chosenRate
     );
 
     const source = offlineCtx.createBufferSource();
@@ -550,7 +565,7 @@ export async function prepareOptimizedAudioPayload(
     source.start(0);
 
     const resampledBuffer = await offlineCtx.startRendering();
-    const wavBlob = audioBufferToWavBlob(resampledBuffer);
+    const wavBlob = audioBufferToWavBlob(resampledBuffer, bitsPerSample);
 
     return new Promise((resolve, reject) => {
       const reader = new FileReader();

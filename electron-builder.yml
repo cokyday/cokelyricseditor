@@ -1,0 +1,37 @@
+appId: com.cokyday.cokesync
+productName: Coke Sync Karaoke Studio
+electronVersion: 33.3.1
+directories:
+  output: dist-desktop
+files:
+  - electron/main.cjs
+  - electron/icon.png
+  - dist-electron/**/*
+  - package.json
+  - "!src/**"
+  - "!api/**"
+  - "!public/**"
+  - "!scripts/**"
+  - "!server.ts"
+  - "!vercel.json"
+  - "!dist/**"
+  - "!dist-desktop/**"
+asarUnpack:
+  - node_modules/kuromoji/dict/**
+extraResources:
+  - from: dist
+    to: dist
+  - from: node_modules/kuromoji/dict
+    to: kuromoji/dict
+  - from: dist-electron/bin
+    to: bin
+  - from: .env.example
+    to: .env.example
+win:
+  icon: electron/icon.png
+  target:
+    - target: portable
+      arch:
+        - x64
+portable:
+  artifactName: CokeSync-Karaoke-Portable.exe
