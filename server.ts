@@ -17,6 +17,14 @@ import {
   validateSafeAiBaseUrl,
   cleanEnvKey,
 } from './src/utils/multiAiProvider';
+import {
+  detectLocalWhisperStatus,
+  downloadWhisperEngine,
+  downloadWhisperModel,
+  getWhisperDownloadProgress,
+  resolveWhisperModelPresetId,
+  transcribeWithLocalWhisperCli,
+} from './src/utils/localWhisperManager';
 
 const execFileAsync = promisify(execFile);
 
@@ -101,7 +109,16 @@ const PORT = process.env.NODE_ENV === 'production' ? (Number(process.env.PORT) |
 app.use(express.json({ limit: '100mb' }));
 app.use(express.urlencoded({ limit: '100mb', extended: true }));
 
-const ai = createMultiProviderAiClient(loadPortableEnv);
+const ai = createMultiProviderAiClient(loadPortableEnv, async (p) =>
+  transcribeWithLocalWhisperCli({
+    envFilePath: resolveWritableEnvPath(),
+    ffmpegPath: getFfmpegBinaryPath(),
+    audioBase64: p.audioBase64,
+    mimeType: p.mimeType,
+    requestedModel: p.model,
+    promptHint: p.promptHint,
+  })
+);
 
 function isFatalApiError(err: any): boolean {
   const msg = String(err?.message || '').toLowerCase();
@@ -10224,14 +10241,140 @@ function upsertEnvFileValues(filePath: string, updates: Record<string, string>):
   loadPortableEnv();
 }
 
-app.get('/api/ai-config', (req, res) => {
+app.get('/api/ai-config', async (req, res) => {
   loadPortableEnv();
   const canEditLocalEnv = isLocalEnvEditableRequest(req);
+  const envFilePath = resolveWritableEnvPath();
+  let whisperStatus = null;
+
+  if (canEditLocalEnv) {
+    try {
+      whisperStatus = await detectLocalWhisperStatus(envFilePath);
+      const envUpdates: Record<string, string> = {};
+
+      // Auto-configure LOCAL_WHISPER_BASE_URL if Whisper is detected locally & not set yet
+      if (!validateSafeAiBaseUrl(process.env.LOCAL_WHISPER_BASE_URL) && whisperStatus.autoBaseUrl) {
+        envUpdates.LOCAL_WHISPER_BASE_URL = whisperStatus.autoBaseUrl;
+      }
+      // If a downloaded model exists and none is set (or current preset isn't installed), select first installed model
+      if (whisperStatus.installedModels.length > 0) {
+        const currentPreset = resolveWhisperModelPresetId(process.env.LOCAL_WHISPER_MODEL);
+        const hasCurrent =
+          currentPreset && whisperStatus.installedModels.some((m) => m.id === currentPreset);
+        if (!hasCurrent) {
+          envUpdates.LOCAL_WHISPER_MODEL = `Systran/faster-whisper-${whisperStatus.installedModels[0].id}`;
+        }
+      }
+      if (Object.keys(envUpdates).length > 0) {
+        upsertEnvFileValues(envFilePath, envUpdates);
+      }
+    } catch {
+      // Ignore detection error and keep status non-blocking
+    }
+  }
+
   const summary = getAiConfigStatusSummary();
   return res.json({
     success: true,
     canEditLocalEnv,
+    whisperStatus,
     ...summary,
+  });
+});
+
+app.get('/api/whisper/status', async (req, res) => {
+  loadPortableEnv();
+  const canEditLocalEnv = isLocalEnvEditableRequest(req);
+  if (!canEditLocalEnv) {
+    return res.json({
+      success: true,
+      canEditLocalEnv: false,
+      whisperStatus: null,
+      ...getAiConfigStatusSummary(),
+    });
+  }
+  const envFilePath = resolveWritableEnvPath();
+  const whisperStatus = await detectLocalWhisperStatus(envFilePath);
+  return res.json({
+    success: true,
+    canEditLocalEnv: true,
+    whisperStatus,
+    ...getAiConfigStatusSummary(),
+  });
+});
+
+app.post('/api/whisper/download-engine', (req, res) => {
+  if (!isLocalEnvEditableRequest(req)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Offline Whisper download is only enabled in the local desktop app or localhost.',
+    });
+  }
+
+  const current = getWhisperDownloadProgress();
+  if (current.active) {
+    return res.json({
+      success: true,
+      alreadyActive: true,
+      download: current,
+    });
+  }
+
+  const envFilePath = resolveWritableEnvPath();
+  void downloadWhisperEngine(envFilePath, (autoUrl) => {
+    upsertEnvFileValues(envFilePath, { LOCAL_WHISPER_BASE_URL: autoUrl });
+  }).catch((err: any) => {
+    console.warn('Offline Whisper engine download failed:', err?.message || err);
+  });
+
+  return res.json({
+    success: true,
+    started: true,
+    download: getWhisperDownloadProgress(),
+  });
+});
+
+app.post('/api/whisper/download-model', (req, res) => {
+  if (!isLocalEnvEditableRequest(req)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Offline Whisper model download is only enabled in the local desktop app or localhost.',
+    });
+  }
+
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+  const presetId = resolveWhisperModelPresetId(String(body.model || 'small'));
+  if (!presetId) {
+    return res.status(400).json({
+      success: false,
+      error: 'Select a valid Whisper preset model (tiny, base, small, medium, large-v3-turbo, or large-v3) to download.',
+    });
+  }
+
+  const current = getWhisperDownloadProgress();
+  if (current.active) {
+    return res.json({
+      success: true,
+      alreadyActive: true,
+      download: current,
+    });
+  }
+
+  const envFilePath = resolveWritableEnvPath();
+  void downloadWhisperModel(envFilePath, presetId, (resolvedModel, autoBaseUrl) => {
+    const updates: Record<string, string> = { LOCAL_WHISPER_MODEL: resolvedModel };
+    if (!validateSafeAiBaseUrl(process.env.LOCAL_WHISPER_BASE_URL) && autoBaseUrl) {
+      updates.LOCAL_WHISPER_BASE_URL = autoBaseUrl;
+    }
+    upsertEnvFileValues(envFilePath, updates);
+  }).catch((err: any) => {
+    console.warn('Offline Whisper model download failed:', err?.message || err);
+  });
+
+  return res.json({
+    success: true,
+    started: true,
+    download: getWhisperDownloadProgress(),
   });
 });
 

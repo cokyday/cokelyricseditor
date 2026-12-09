@@ -35,6 +35,7 @@ export function maskSecret(secret: string): string {
 export function validateSafeAiBaseUrl(rawUrl: string | undefined): string | null {
   const trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
   if (!trimmed) return null;
+  if (trimmed === 'local://whisper-cli') return trimmed;
   try {
     const parsed = new URL(trimmed);
     const host = parsed.hostname.toLowerCase();
@@ -590,9 +591,17 @@ ${JSON.stringify(lineInputs)}`;
   });
 }
 
+export type LocalWhisperCliRunner = (params: {
+  audioBase64: string;
+  mimeType: string;
+  model: string;
+  promptHint?: string;
+}) => Promise<WhisperVerboseResult>;
+
 async function generateWithAlternativeProvider(
   provider: AiProviderId,
-  params: GenerateContentLikeParams
+  params: GenerateContentLikeParams,
+  localWhisperCliRunner?: LocalWhisperCliRunner
 ): Promise<GenerateContentLikeResult> {
   const cfg = getProviderConfig(provider);
   const parts = normalizeGeminiContentsParts(params.contents);
@@ -642,15 +651,28 @@ async function generateWithAlternativeProvider(
       throw new Error(`Provider ${provider} does not support Whisper audio transcription.`);
     }
 
-    const whisper = await callWhisperTranscription({
-      provider,
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
-      whisperModel: cfg.whisperModel,
-      audioBase64: inlineAudio.inlineData.data,
-      mimeType: inlineAudio.inlineData.mimeType,
-      promptHint: textPrompt.slice(0, 350),
-    });
+    const whisper =
+      provider === 'whisper' && cfg.baseUrl === 'local://whisper-cli'
+        ? await (async () => {
+            if (!localWhisperCliRunner) {
+              throw new Error('Local Whisper CLI runner is unavailable in this environment.');
+            }
+            return await localWhisperCliRunner({
+              audioBase64: inlineAudio.inlineData!.data,
+              mimeType: inlineAudio.inlineData!.mimeType,
+              model: cfg.whisperModel!,
+              promptHint: textPrompt.slice(0, 350),
+            });
+          })()
+        : await callWhisperTranscription({
+            provider,
+            baseUrl: cfg.baseUrl,
+            apiKey: cfg.apiKey,
+            whisperModel: cfg.whisperModel,
+            audioBase64: inlineAudio.inlineData.data,
+            mimeType: inlineAudio.inlineData.mimeType,
+            promptHint: textPrompt.slice(0, 350),
+          });
 
     // Determine exact output format expected by the caller
     if (
@@ -701,7 +723,10 @@ async function generateWithAlternativeProvider(
   return { text, providerUsed: provider };
 }
 
-export function createMultiProviderAiClient(onReloadEnv: () => void) {
+export function createMultiProviderAiClient(
+  onReloadEnv: () => void,
+  localWhisperCliRunner?: LocalWhisperCliRunner
+) {
   let cachedGeminiKey = '';
   let cachedGeminiInstance: GoogleGenAI | null = null;
 
@@ -749,7 +774,7 @@ export function createMultiProviderAiClient(onReloadEnv: () => void) {
               const res = await getGeminiClient(geminiKey).models.generateContent(params as any);
               return { text: res.text || '', providerUsed: 'gemini' };
             }
-            return await generateWithAlternativeProvider(provider, params);
+            return await generateWithAlternativeProvider(provider, params, localWhisperCliRunner);
           } catch (err: any) {
             lastErr = err;
             console.warn(`AI provider (${provider}) failed, trying next available provider if any:`, err?.message || err);

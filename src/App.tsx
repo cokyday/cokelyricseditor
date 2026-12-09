@@ -40,7 +40,6 @@ import {
   CheckCircle2,
   FolderOpen,
   Save,
-  KeyRound,
 } from 'lucide-react';
 
 const initialEmptyProject: KaraokeProject = {
@@ -1478,16 +1477,6 @@ export default function App() {
             />
 
             <button
-              type="button"
-              onClick={() => setIsAiConfigOpen(true)}
-              className="px-3 py-1.5 text-xs font-semibold text-zinc-200 bg-zinc-800 hover:bg-zinc-700 hover:text-white border border-zinc-700 hover:border-amber-500/50 rounded-xl flex items-center gap-1.5 transition active:scale-95 shadow-sm cursor-pointer"
-              title="Configure AI API Keys"
-            >
-              <KeyRound className="w-3.5 h-3.5 text-amber-400" />
-              <span>API Key</span>
-            </button>
-
-            <button
               onClick={() => appProjectFileInputRef.current?.click()}
               className="px-3 py-1.5 text-xs font-semibold text-zinc-200 bg-zinc-800 hover:bg-zinc-700 hover:text-white border border-zinc-700 hover:border-pink-500/50 rounded-xl flex items-center gap-1.5 transition active:scale-95 shadow-sm cursor-pointer"
               title="Load project or 3rd-party transcript (.json, .vtt, .srt, .lrc, .ass, .sbv, .xml, .csv, .tsv, .txt)"
@@ -2072,6 +2061,7 @@ export default function App() {
             lines: project.song.lines,
           }}
           onResetAll={() => handleFullResetApp({ keepTranscribeModalOpen: true })}
+          onOpenAiConfig={() => setIsAiConfigOpen(true)}
         />
       )}
 

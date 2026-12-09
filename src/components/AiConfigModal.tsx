@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   KeyRound,
   X,
@@ -12,12 +12,38 @@ import {
   Loader2,
   ShieldCheck,
   Mic,
+  Download,
+  CheckCircle2,
+  SlidersHorizontal,
 } from 'lucide-react';
+
+export interface WhisperDownloadProgress {
+  active: boolean;
+  kind: 'engine' | 'model' | null;
+  targetId?: string;
+  stage: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  progressPct: number;
+  error?: string;
+}
+
+export interface DetectedWhisperStatus {
+  engineInstalled: boolean;
+  enginePath: string | null;
+  engineKind: 'cli' | 'http' | 'none';
+  detectedHttpUrl: string | null;
+  autoBaseUrl: string | null;
+  installedModels: Array<{ id: string; fileName: string; filePath: string; sizeBytes: number }>;
+  canDownloadEngineOnThisOs: boolean;
+  download: WhisperDownloadProgress;
+}
 
 export interface AiConfigSummary {
   canEditLocalEnv: boolean;
   aiProvider: string;
   activeProviders: string[];
+  whisperStatus?: DetectedWhisperStatus | null;
   providers: {
     gemini: { configured: boolean; masked: string };
     groq: { configured: boolean; masked: string };
@@ -66,54 +92,64 @@ const PROVIDER_TABS: Array<{ id: SpecificProviderKey; shortLabel: string }> = [
 
 const WHISPER_MODEL_PRESETS = [
   {
+    id: 'small',
     value: 'Systran/faster-whisper-small',
-    label: 'Small (~500 MB) — Recommended balance for Japanese (faster-whisper / Speaches)',
+    label: 'Small (~466 MB) — Recommended balance for Japanese',
+    downloadable: true,
   },
   {
+    id: 'base',
     value: 'Systran/faster-whisper-base',
-    label: 'Base (~150 MB) — Fast & lightweight for low-RAM PCs (faster-whisper / Speaches)',
+    label: 'Base (~142 MB) — Fast & lightweight for low-RAM PCs',
+    downloadable: true,
   },
   {
+    id: 'tiny',
     value: 'Systran/faster-whisper-tiny',
-    label: 'Tiny (~75 MB) — Fastest speed, basic accuracy (faster-whisper / Speaches)',
+    label: 'Tiny (~75 MB) — Fastest speed, basic accuracy',
+    downloadable: true,
   },
   {
+    id: 'medium',
     value: 'Systran/faster-whisper-medium',
-    label: 'Medium (~1.5 GB) — High accuracy for vocals (faster-whisper / Speaches)',
+    label: 'Medium (~1.5 GB) — High accuracy for vocals',
+    downloadable: true,
   },
   {
+    id: 'large-v3-turbo',
     value: 'Systran/faster-whisper-large-v3-turbo',
-    label: 'Large-v3-Turbo (~1.6 GB) — Fast + High accuracy (faster-whisper / Speaches)',
+    label: 'Large-v3-Turbo (~1.5 GB) — Fast + High accuracy',
+    downloadable: true,
   },
   {
+    id: 'large-v3',
     value: 'Systran/faster-whisper-large-v3',
-    label: 'Large-v3 (~3 GB) — Best accuracy, GPU recommended (faster-whisper / Speaches)',
+    label: 'Large-v3 (~2.9 GB) — Best accuracy (GPU recommended)',
+    downloadable: true,
   },
   {
+    id: 'whisper-1',
     value: 'whisper-1',
-    label: 'whisper-1 — Standard default alias (LocalAI / OpenAI-compatible)',
-  },
-  {
-    value: 'small',
-    label: 'small — Short model name (whisper.cpp / custom server)',
-  },
-  {
-    value: 'medium',
-    label: 'medium — Short model name (whisper.cpp / custom server)',
-  },
-  {
-    value: 'large-v3',
-    label: 'large-v3 — Short model name (whisper.cpp / custom server)',
+    label: 'whisper-1 — External LocalAI / OpenAI-compatible default',
+    downloadable: false,
   },
 ];
 
 const WHISPER_PRESET_VALUES = new Set(WHISPER_MODEL_PRESETS.map((m) => m.value));
 
 const WHISPER_URL_PRESETS = [
-  { label: 'Speaches / faster-whisper (:8000)', url: 'http://127.0.0.1:8000/v1' },
+  { label: 'Built-in CLI', url: 'local://whisper-cli' },
+  { label: 'Speaches (:8000)', url: 'http://127.0.0.1:8000/v1' },
   { label: 'LocalAI (:8080)', url: 'http://127.0.0.1:8080/v1' },
   { label: 'whisper.cpp (:8178)', url: 'http://127.0.0.1:8178/v1' },
 ];
+
+function formatBytesMb(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 MB';
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  return `${mb.toFixed(1)} MB`;
+}
 
 export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, onConfigSaved }) => {
   const [loading, setLoading] = useState<boolean>(true);
@@ -121,6 +157,8 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [status, setStatus] = useState<AiConfigSummary | null>(null);
+  const [whisperStatus, setWhisperStatus] = useState<DetectedWhisperStatus | null>(null);
+  const [showManualWhisperUrl, setShowManualWhisperUrl] = useState<boolean>(false);
 
   const [aiProvider, setAiProvider] = useState<string>('auto');
   const [viewedProvider, setViewedProvider] = useState<SpecificProviderKey>('groq');
@@ -147,8 +185,11 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
 
   const [showKey, setShowKey] = useState<Record<string, boolean>>({});
 
-  const resetPendingEdits = (data: AiConfigSummary) => {
+  const resetPendingEdits = useCallback((data: AiConfigSummary) => {
     setStatus(data);
+    if (data.whisperStatus !== undefined) {
+      setWhisperStatus(data.whisperStatus);
+    }
     const nextProvider = data.aiProvider || 'auto';
     setAiProvider(nextProvider);
     if (nextProvider !== 'auto' && ['groq', 'gemini', 'openrouter', 'openai', 'custom'].includes(nextProvider)) {
@@ -161,7 +202,10 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
     }
     setCustomBaseUrl(data.providers.custom.baseUrl || '');
     setCustomModel(data.providers.custom.model || '');
-    setLocalWhisperBaseUrl(data.providers.whisper?.baseUrl || '');
+
+    const autoDetectedOrSavedUrl =
+      data.providers.whisper?.baseUrl || data.whisperStatus?.autoBaseUrl || '';
+    setLocalWhisperBaseUrl(autoDetectedOrSavedUrl);
 
     const loadedWhisperModel = data.providers.whisper?.model || 'Systran/faster-whisper-small';
     if (WHISPER_PRESET_VALUES.has(loadedWhisperModel)) {
@@ -184,7 +228,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
     setClearCustom(false);
     setClearCustomApiKey(false);
     setClearLocalWhisper(false);
-  };
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -215,7 +259,48 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
     return () => {
       cancelled = true;
     };
-  }, [isOpen]);
+  }, [isOpen, resetPendingEdits]);
+
+  // Poll Whisper download progress cleanly while an engine/model download is running
+  const isDownloading = Boolean(whisperStatus?.download?.active);
+  useEffect(() => {
+    if (!isOpen || !isDownloading) return;
+    let cancelled = false;
+
+    const timer = window.setInterval(() => {
+      fetch('/api/whisper/status')
+        .then((r) => r.json())
+        .then((data) => {
+          if (cancelled || !data?.success) return;
+          setStatus(data);
+          if (data.whisperStatus) {
+            setWhisperStatus(data.whisperStatus);
+            const resolvedUrl =
+              data.providers?.whisper?.baseUrl || data.whisperStatus?.autoBaseUrl || '';
+            if (resolvedUrl) {
+              setLocalWhisperBaseUrl(resolvedUrl);
+              setClearLocalWhisper(false);
+            }
+            if (!data.whisperStatus.download?.active) {
+              if (data.whisperStatus.download?.error) {
+                setErrorMsg(data.whisperStatus.download.error);
+              } else if (data.whisperStatus.download?.stage) {
+                setSuccessMsg(data.whisperStatus.download.stage);
+                onConfigSaved?.(data);
+              }
+            }
+          }
+        })
+        .catch(() => {
+          // ignore transient poll failure
+        });
+    }, 800);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isOpen, isDownloading, onConfigSaved]);
 
   if (!isOpen) return null;
 
@@ -235,6 +320,69 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
       ? localWhisperCustomModel.trim() || 'whisper-1'
       : localWhisperModelSelect;
 
+  const selectedModelPreset = WHISPER_MODEL_PRESETS.find((m) => m.value === localWhisperModelSelect);
+  const installedModelIds = new Set(
+    (whisperStatus?.installedModels || []).map((m) => m.id.toLowerCase())
+  );
+  const isSelectedModelInstalled = Boolean(
+    selectedModelPreset?.id && installedModelIds.has(selectedModelPreset.id.toLowerCase())
+  );
+
+  const handleDownloadWhisperEngine = async () => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch('/api/whisper/download-engine', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        setErrorMsg(data?.error || 'Failed to start Whisper download.');
+        return;
+      }
+      setWhisperStatus((prev) => ({
+        engineInstalled: prev?.engineInstalled ?? false,
+        enginePath: prev?.enginePath ?? null,
+        engineKind: prev?.engineKind ?? 'none',
+        detectedHttpUrl: prev?.detectedHttpUrl ?? null,
+        autoBaseUrl: prev?.autoBaseUrl ?? null,
+        installedModels: prev?.installedModels ?? [],
+        canDownloadEngineOnThisOs: prev?.canDownloadEngineOnThisOs ?? true,
+        download: data.download,
+      }));
+    } catch {
+      setErrorMsg('Unable to start Offline Whisper download.');
+    }
+  };
+
+  const handleDownloadWhisperModel = async () => {
+    if (!selectedModelPreset || !selectedModelPreset.downloadable) return;
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch('/api/whisper/download-model', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: selectedModelPreset.id }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        setErrorMsg(data?.error || 'Failed to start Whisper model download.');
+        return;
+      }
+      setWhisperStatus((prev) => ({
+        engineInstalled: prev?.engineInstalled ?? false,
+        enginePath: prev?.enginePath ?? null,
+        engineKind: prev?.engineKind ?? 'none',
+        detectedHttpUrl: prev?.detectedHttpUrl ?? null,
+        autoBaseUrl: prev?.autoBaseUrl ?? null,
+        installedModels: prev?.installedModels ?? [],
+        canDownloadEngineOnThisOs: prev?.canDownloadEngineOnThisOs ?? true,
+        download: data.download,
+      }));
+    } catch {
+      setErrorMsg('Unable to start Whisper model download.');
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!status?.canEditLocalEnv) return;
@@ -244,6 +392,9 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
     setSuccessMsg(null);
 
     try {
+      const autoWhisperUrl =
+        localWhisperBaseUrl.trim() || whisperStatus?.autoBaseUrl || '';
+
       const res = await fetch('/api/ai-config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -262,7 +413,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
           customApiKey: customApiKey.trim() || undefined,
           clearCustom,
           clearCustomApiKey,
-          localWhisperBaseUrl: clearLocalWhisper ? '' : localWhisperBaseUrl.trim(),
+          localWhisperBaseUrl: clearLocalWhisper ? '' : autoWhisperUrl,
           localWhisperModel: clearLocalWhisper ? '' : resolvedWhisperModelToSave,
           clearLocalWhisper,
         }),
@@ -389,9 +540,14 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
     </div>
   );
 
+  const effectiveWhisperUrlDisplay = clearLocalWhisper
+    ? ''
+    : localWhisperBaseUrl.trim() || whisperStatus?.autoBaseUrl || '';
+  const whisperEngineReady = Boolean(whisperStatus?.engineInstalled || effectiveWhisperUrlDisplay);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div className="w-full max-w-xl bg-zinc-900 border border-zinc-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+      <div className="w-full max-w-3xl bg-zinc-900 border border-zinc-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950/60">
           <div className="flex items-center gap-2.5">
@@ -520,7 +676,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                 )}
               </div>
 
-              {/* Dynamic Provider Input Panel (hidden when 'whisper' mode is focused cleanly on the bottom card) */}
+              {/* Dynamic Provider Input Panel */}
               {aiProvider !== 'whisper' && activeDetailProvider === 'groq' &&
                 renderSecretCard({
                   id: 'groq',
@@ -713,102 +869,207 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                         </span>
                       </div>
                       <p className="text-[11px] text-zinc-400">
-                        Pick a preset Whisper model below to transcribe audio 100% offline with zero typing errors.
+                        Automatically detects existing Whisper on your PC or lets you download it in one click.
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2">
-                    {status?.providers.whisper?.configured && !clearLocalWhisper ? (
-                      <>
-                        <span className="px-2 py-0.5 rounded-md bg-emerald-950/70 border border-emerald-500/40 text-emerald-300 text-[11px] font-mono">
-                          Configured
+                  {/* Status + Download Whisper Button right next to Optional */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {whisperEngineReady && !clearLocalWhisper ? (
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-950/70 border border-emerald-500/40 text-emerald-300 text-[11px] font-medium flex items-center gap-1">
+                        <CheckCircle2 className="w-3 h-3" />
+                        <span>
+                          {whisperStatus?.engineKind === 'http'
+                            ? 'Whisper Server Detected'
+                            : whisperStatus?.engineInstalled
+                              ? 'Whisper Installed'
+                              : 'Configured'}
                         </span>
-                        {canEdit && (
-                          <button
-                            type="button"
-                            onClick={() => setClearLocalWhisper(true)}
-                            className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-red-950/60 hover:text-red-300 text-zinc-400 text-[11px] flex items-center gap-1 transition cursor-pointer"
-                            title="Remove Offline Whisper configuration"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            <span>Remove</span>
-                          </button>
-                        )}
-                      </>
-                    ) : clearLocalWhisper ? (
-                      <button
-                        type="button"
-                        onClick={() => setClearLocalWhisper(false)}
-                        className="px-2 py-0.5 rounded-md bg-red-950/70 border border-red-500/40 text-red-300 text-[11px] cursor-pointer"
-                      >
-                        Marked for removal (click to undo)
-                      </button>
+                      </span>
                     ) : (
                       <span className="px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-800 text-zinc-500 text-[11px]">
                         Optional
                       </span>
                     )}
+
+                    {canEdit && !whisperStatus?.engineInstalled && (
+                      <button
+                        type="button"
+                        onClick={handleDownloadWhisperEngine}
+                        disabled={isDownloading}
+                        className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                        title="Download and install standalone Offline Whisper engine automatically"
+                      >
+                        {isDownloading && whisperStatus?.download.kind === 'engine' ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Download className="w-3 h-3" />
+                        )}
+                        <span>Download Whisper</span>
+                      </button>
+                    )}
+
+                    {status?.providers.whisper?.configured && !clearLocalWhisper && canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => setClearLocalWhisper(true)}
+                        className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-red-950/60 hover:text-red-300 text-zinc-400 text-[11px] flex items-center gap-1 transition cursor-pointer"
+                        title="Remove Offline Whisper configuration"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+
+                    {clearLocalWhisper && (
+                      <button
+                        type="button"
+                        onClick={() => setClearLocalWhisper(false)}
+                        className="px-2 py-0.5 rounded-md bg-red-950/70 border border-red-500/40 text-red-300 text-[11px] cursor-pointer"
+                      >
+                        Undo removal
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {/* Quick Server URL Presets */}
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="block text-[11px] font-mono text-zinc-400">
-                      LOCAL_WHISPER_BASE_URL
-                    </label>
-                    <div className="flex flex-wrap items-center gap-1">
-                      {WHISPER_URL_PRESETS.map((preset) => (
-                        <button
-                          key={preset.url}
-                          type="button"
-                          disabled={!canEdit}
-                          onClick={() => {
-                            if (clearLocalWhisper) setClearLocalWhisper(false);
-                            setLocalWhisperBaseUrl(preset.url);
-                          }}
-                          className="px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10px] text-cyan-300 transition cursor-pointer disabled:opacity-50"
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
+                {/* Live Download Progress Bar */}
+                {whisperStatus?.download?.active && (
+                  <div className="p-2.5 rounded-lg bg-zinc-900 border border-cyan-500/30 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-cyan-300 font-medium flex items-center gap-1.5">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>{whisperStatus.download.stage}</span>
+                      </span>
+                      <span className="font-mono text-zinc-300">
+                        {whisperStatus.download.progressPct}%
+                        {whisperStatus.download.totalBytes > 0 &&
+                          ` (${formatBytesMb(whisperStatus.download.downloadedBytes)} / ${formatBytesMb(
+                            whisperStatus.download.totalBytes
+                          )})`}
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+                      <div
+                        className="h-full bg-cyan-400 transition-all duration-300"
+                        style={{ width: `${Math.max(4, whisperStatus.download.progressPct)}%` }}
+                      />
                     </div>
                   </div>
-                  <input
-                    type="text"
-                    value={clearLocalWhisper ? '' : localWhisperBaseUrl}
-                    onChange={(e) => {
-                      if (clearLocalWhisper) setClearLocalWhisper(false);
-                      setLocalWhisperBaseUrl(e.target.value);
-                    }}
-                    disabled={!canEdit}
-                    placeholder="http://127.0.0.1:8000/v1 (leave empty if unused)"
-                    className="w-full bg-zinc-900 border border-zinc-700 focus:border-cyan-500/60 rounded-lg px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none disabled:opacity-50 font-mono"
-                  />
+                )}
+
+                {/* Automatic LOCAL_WHISPER_BASE_URL summary (with optional Manual URL toggle) */}
+                <div className="px-3 py-2 rounded-lg bg-zinc-900/80 border border-zinc-800 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="flex items-center gap-1.5 text-zinc-400">
+                      <span className="font-mono text-zinc-500">LOCAL_WHISPER_BASE_URL:</span>
+                      <span className="font-mono text-cyan-300">
+                        {effectiveWhisperUrlDisplay === 'local://whisper-cli'
+                          ? 'Auto (Built-in Offline Whisper)'
+                          : effectiveWhisperUrlDisplay || 'Auto-configured after Download Whisper'}
+                      </span>
+                    </div>
+                    {canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => setShowManualWhisperUrl((v) => !v)}
+                        className="text-[11px] text-zinc-400 hover:text-cyan-300 flex items-center gap-1 cursor-pointer"
+                      >
+                        <SlidersHorizontal className="w-3 h-3" />
+                        <span>{showManualWhisperUrl ? 'Hide URL' : 'Edit URL'}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {showManualWhisperUrl && (
+                    <div className="space-y-1.5 pt-1 border-t border-zinc-800/80">
+                      <div className="flex flex-wrap items-center gap-1">
+                        {WHISPER_URL_PRESETS.map((preset) => (
+                          <button
+                            key={preset.url}
+                            type="button"
+                            disabled={!canEdit}
+                            onClick={() => {
+                              if (clearLocalWhisper) setClearLocalWhisper(false);
+                              setLocalWhisperBaseUrl(preset.url);
+                            }}
+                            className="px-2 py-0.5 rounded bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-[10px] text-cyan-300 transition cursor-pointer disabled:opacity-50"
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                      <input
+                        type="text"
+                        value={clearLocalWhisper ? '' : localWhisperBaseUrl}
+                        onChange={(e) => {
+                          if (clearLocalWhisper) setClearLocalWhisper(false);
+                          setLocalWhisperBaseUrl(e.target.value);
+                        }}
+                        disabled={!canEdit}
+                        placeholder="Auto-filled when Whisper is installed or running locally"
+                        className="w-full bg-zinc-950 border border-zinc-700 focus:border-cyan-500/60 rounded-lg px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none disabled:opacity-50 font-mono"
+                      />
+                    </div>
+                  )}
                 </div>
 
-                {/* Beginner-Friendly Whisper Model Preset Dropdown */}
+                {/* Offline Whisper Model Preset Dropdown + Download Model Button */}
                 <div className="space-y-1.5">
                   <label className="block text-[11px] font-mono text-zinc-400">
                     Offline Whisper Model Preset (<span className="text-cyan-300">LOCAL_WHISPER_MODEL</span>)
                   </label>
-                  <select
-                    value={localWhisperModelSelect}
-                    onChange={(e) => {
-                      if (clearLocalWhisper) setClearLocalWhisper(false);
-                      setLocalWhisperModelSelect(e.target.value);
-                    }}
-                    disabled={!canEdit}
-                    className="w-full bg-zinc-900 border border-zinc-700 focus:border-cyan-500/60 rounded-lg px-3 py-2 text-xs text-zinc-100 outline-none disabled:opacity-50"
-                  >
-                    {WHISPER_MODEL_PRESETS.map((preset) => (
-                      <option key={preset.value} value={preset.value}>
-                        {preset.label}
-                      </option>
-                    ))}
-                    <option value="__custom__">Custom model name (type manually)...</option>
-                  </select>
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                    <select
+                      value={localWhisperModelSelect}
+                      onChange={(e) => {
+                        if (clearLocalWhisper) setClearLocalWhisper(false);
+                        setLocalWhisperModelSelect(e.target.value);
+                      }}
+                      disabled={!canEdit}
+                      className="min-w-0 flex-1 bg-zinc-900 border border-zinc-700 focus:border-cyan-500/60 rounded-lg px-3 py-2 text-xs text-zinc-100 outline-none disabled:opacity-50"
+                    >
+                      {WHISPER_MODEL_PRESETS.map((preset) => {
+                        const downloaded = installedModelIds.has(preset.id.toLowerCase());
+                        return (
+                          <option key={preset.value} value={preset.value}>
+                            {downloaded ? `✓ [Installed] ${preset.label}` : preset.label}
+                          </option>
+                        );
+                      })}
+                      <option value="__custom__">Custom model name (type manually)...</option>
+                    </select>
+
+                    {selectedModelPreset?.downloadable && canEdit && (
+                      <button
+                        type="button"
+                        onClick={handleDownloadWhisperModel}
+                        disabled={isDownloading || isSelectedModelInstalled}
+                        className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap border transition ${
+                          isSelectedModelInstalled
+                            ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300 cursor-default'
+                            : 'bg-cyan-500 hover:bg-cyan-400 border-cyan-400 text-zinc-950 cursor-pointer disabled:opacity-50'
+                        }`}
+                      >
+                        {isSelectedModelInstalled ? (
+                          <>
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Installed</span>
+                          </>
+                        ) : isDownloading && whisperStatus?.download.kind === 'model' ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>Downloading...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Download Model</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
 
                   {localWhisperModelSelect === '__custom__' && (
                     <input

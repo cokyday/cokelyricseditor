@@ -21,6 +21,7 @@ import {
   Lock,
   Search,
   MousePointerClick,
+  KeyRound,
 } from 'lucide-react';
 import { KaraokeLine, KaraokeProject, KaraokeWord } from '../types/karaoke';
 import {
@@ -59,6 +60,7 @@ import {
   fetchHelloProWikiColors,
 } from '../utils/wikiColorAutoSync';
 import { YouTubeMiniPlayer } from './YouTubeMiniPlayer';
+import { AiConfigModal } from './AiConfigModal';
 import {
   ExtractorStatusModal,
   ExtractorCooldownStatus,
@@ -93,6 +95,7 @@ interface TranscribeModalProps {
     lines?: KaraokeLine[];
   };
   onResetAll?: () => void;
+  onOpenAiConfig?: () => void;
 }
 
 type DetectedLink =
@@ -850,6 +853,7 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
   isExternalSongLocked = false,
   externalSongSummary,
   onResetAll,
+  onOpenAiConfig,
 }) => {
   // Audio file upload states
   const [file, setFile] = useState<File | null>(null);
@@ -868,6 +872,7 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
   const [showDisclaimer, setShowDisclaimer] = useState(false);
   const [showReferenceModal, setShowReferenceModal] = useState(false);
   const [showManualModal, setShowManualModal] = useState(false);
+  const [showAiConfigModal, setShowAiConfigModal] = useState(false);
   const [manualLyricsDraft, setManualLyricsDraft] = useState('');
   const [manualLyricsError, setManualLyricsError] = useState<string | null>(null);
   const [isConfirmingReset, setIsConfirmingReset] = useState(false);
@@ -4712,19 +4717,30 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
             onClick={() => !isLoading && setShowReferenceModal(false)}
           >
             <div
-              className="relative w-full max-w-lg max-h-[88vh] flex flex-col bg-zinc-900 border border-pink-500/40 rounded-2xl shadow-2xl shadow-pink-950/40 overflow-hidden"
+              className="relative w-full max-w-2xl max-h-[88vh] flex flex-col bg-zinc-900 border border-pink-500/40 rounded-2xl shadow-2xl shadow-pink-950/40 overflow-hidden"
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="flex items-center justify-between px-5 py-3.5 border-b border-zinc-800 bg-zinc-950/90 shrink-0">
-                <div className="flex items-center gap-2.5">
-                  <div className="p-2 rounded-xl bg-pink-500/15 border border-pink-500/30 text-pink-400">
+              <div className="flex items-center justify-between px-5 py-3.5 border-b border-zinc-800 bg-zinc-950/90 shrink-0 gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="p-2 rounded-xl bg-pink-500/15 border border-pink-500/30 text-pink-400 shrink-0">
                     <Sparkles className="w-4 h-4" />
                   </div>
-                  <div>
-                    <h4 className="text-sm font-bold text-white leading-tight">
-                      Transcribe (AI) — Reference Lyrics
-                    </h4>
-                    <p className="text-[11px] text-zinc-400">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h4 className="text-sm font-bold text-white leading-tight">
+                        Transcribe (AI)
+                      </h4>
+                      <button
+                        type="button"
+                        onClick={() => setShowDisclaimer(true)}
+                        className="px-2.5 py-1 text-[11px] font-bold text-amber-400 hover:text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/35 hover:border-amber-500/55 rounded-lg flex items-center gap-1 transition shadow-sm active:scale-95 cursor-pointer"
+                        title="View Transcriber AI Disclaimer"
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span>DISCLAIMER</span>
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-zinc-400 mt-0.5">
                       Please enter accurate reference lyrics so AI can match and align every line properly.
                     </p>
                   </div>
@@ -4733,7 +4749,7 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
                   type="button"
                   onClick={() => setShowReferenceModal(false)}
                   disabled={isLoading}
-                  className="p-1.5 text-zinc-400 hover:text-white rounded-lg hover:bg-zinc-800 transition cursor-pointer disabled:opacity-40"
+                  className="p-1.5 text-zinc-400 hover:text-white rounded-lg hover:bg-zinc-800 transition cursor-pointer disabled:opacity-40 shrink-0"
                   title="Close popup"
                 >
                   <X className="w-4 h-4" />
@@ -4793,9 +4809,20 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
 
                 <div>
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                    <label className="block text-xs font-bold text-zinc-200">
-                      Reference Lyrics &quot;{lyricFormat === 'romaji' ? 'Romaji' : 'Japanese'}&quot; (required for AI)
+                    <label className="block text-xs font-bold text-zinc-200 leading-tight">
+                      Reference Lyrics &quot;{lyricFormat === 'romaji' ? 'Romaji' : 'Japanese'}&quot;
+                      <br />
+                      <span className="text-zinc-400 font-semibold">(required for AI)</span>
                     </label>
+                    <button
+                      type="button"
+                      onClick={() => (onOpenAiConfig ? onOpenAiConfig() : setShowAiConfigModal(true))}
+                      className="px-3.5 py-2 text-xs font-bold text-amber-200 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/45 rounded-xl flex items-center gap-2 transition active:scale-95 shadow-sm cursor-pointer shrink-0"
+                      title="Configure AI API Keys & Offline Whisper"
+                    >
+                      <KeyRound className="w-4 h-4 text-amber-400" />
+                      <span>API Key</span>
+                    </button>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
@@ -4824,12 +4851,6 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
                         <Link2 className="w-3 h-3 text-pink-400" />
                         <span>Input Link Hello! Pro Wiki</span>
                       </button>
-                      {lyricsGuide.split('\n').map((l) => l.trim()).filter(Boolean).length > 0 && (
-                        <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-pink-500/15 border border-pink-500/30 text-pink-300 font-semibold flex items-center gap-1">
-                          <CheckCircle2 className="w-3 h-3 text-pink-400" />
-                          {lyricsGuide.split('\n').map((l) => l.trim()).filter(Boolean).length} lines
-                        </span>
-                      )}
                     </div>
                   </div>
                   {renderWikiLookupNotice()}
@@ -4875,17 +4896,7 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-t border-zinc-800 bg-zinc-950/70 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setShowDisclaimer(true)}
-                  className="px-3.5 py-2 text-xs font-bold text-amber-400 hover:text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 hover:border-amber-500/50 rounded-xl flex items-center gap-1.5 transition shadow-sm active:scale-95 cursor-pointer"
-                  title="View Transcriber AI Disclaimer"
-                >
-                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>DISCLAIMER</span>
-                </button>
-
+              <div className="flex flex-wrap items-center justify-end gap-2 px-5 py-3.5 border-t border-zinc-800 bg-zinc-950/70 shrink-0">
                 <div className="flex items-center gap-2 ml-auto">
                   <button
                     type="button"
@@ -5161,6 +5172,20 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
                   </span>
                   <p className="text-zinc-200 leading-relaxed">
                     <mark className="bg-yellow-300/95 text-zinc-950 font-bold px-1.5 py-0.5 rounded-[3px] box-decoration-clone shadow-sm">
+                      An API Key input is required to run AI features (Local AI is recommended)
+                    </mark>
+                    . To keep the application fast, it does not scan your entire hard drive automatically—please kindly move or copy your Whisper files into the{' '}
+                    <span className="font-mono text-amber-300">whisper\</span> folder next to the .exe, or run your local server and enter its URL via the{' '}
+                    <span className="font-semibold text-zinc-100">Edit URL</span> button.
+                  </p>
+                </div>
+
+                <div className="flex items-start gap-3 p-3 rounded-xl bg-zinc-900/70 border border-zinc-800/80 hover:border-amber-500/30 transition">
+                  <span className="flex items-center justify-center w-5 h-5 rounded-full bg-amber-500/20 text-amber-400 text-xs font-bold shrink-0 mt-0.5 border border-amber-500/30">
+                    !
+                  </span>
+                  <p className="text-zinc-200 leading-relaxed">
+                    <mark className="bg-yellow-300/95 text-zinc-950 font-bold px-1.5 py-0.5 rounded-[3px] box-decoration-clone shadow-sm">
                       Daily usage of Transcriber AI is limited
                     </mark>{' '}
                     because available AI processing tokens are strictly capped each day. Please use it thoughtfully.
@@ -5347,6 +5372,13 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
         isRefreshing={isRefreshingExtractorStatus}
         onRefresh={refreshExtractorStatus}
       />
+
+      {showAiConfigModal && (
+        <AiConfigModal
+          isOpen={showAiConfigModal}
+          onClose={() => setShowAiConfigModal(false)}
+        />
+      )}
     </div>
   );
 };
