@@ -12,9 +12,11 @@ export default defineConfig(() => {
       },
     },
     server: {
+      allowedHosts: ['sb-gna43ftg3y9x.vercel.run'],
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
+      // The preview is served over an HTTPS proxy on port 443, so the HMR client must connect via wss:443.
+      hmr: process.env.DISABLE_HMR === 'true' ? false : {protocol: 'wss', clientPort: 443},
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
