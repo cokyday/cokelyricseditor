@@ -1,5 +1,6 @@
 @echo off
 setlocal
+cd /d "%~dp0"
 echo ============================================================
 echo   Coke Sync Karaoke Studio - Windows Portable .exe Builder
 echo ============================================================
@@ -13,16 +14,16 @@ if errorlevel 1 (
 )
 
 echo [1/4] Menginstal dependencies project...
-call npm install
+call npm install --legacy-peer-deps
 if errorlevel 1 (
-  echo [ERROR] Gagal menjalankan npm install.
+  echo [ERROR] Gagal menjalankan npm install. Cek pesan error di atas.
   pause
   exit /b 1
 )
 
 if not exist "node_modules\electron" (
   echo [2/4] Menginstal Electron, electron-builder, dan ffmpeg-static...
-  call npm install --no-save electron@^33.3.1 electron-builder@^25.1.8 ffmpeg-static
+  call npm install --no-save --legacy-peer-deps electron@^33.3.1 electron-builder@^25.1.8 ffmpeg-static
   if errorlevel 1 (
     echo [ERROR] Gagal menginstal electron / electron-builder / ffmpeg-static.
     pause
@@ -30,7 +31,7 @@ if not exist "node_modules\electron" (
   )
 ) else if not exist "node_modules\ffmpeg-static\ffmpeg.exe" (
   echo [2/4] Menginstal ffmpeg-static (bundel ffmpeg.exe)...
-  call npm install --no-save ffmpeg-static
+  call npm install --no-save --legacy-peer-deps ffmpeg-static
   if errorlevel 1 (
     echo [ERROR] Gagal menginstal ffmpeg-static.
     pause
@@ -49,7 +50,11 @@ if errorlevel 1 (
 )
 
 echo [4/4] Mengemas menjadi Windows Portable .exe...
-call npx electron-builder --config electron-builder.yml --win portable
+if exist "node_modules\.bin\electron-builder.cmd" (
+  call "node_modules\.bin\electron-builder.cmd" --config electron-builder.yml --win portable
+) else (
+  call npx --yes electron-builder --config electron-builder.yml --win portable
+)
 if errorlevel 1 (
   echo [ERROR] Gagal membuat file .exe portable.
   pause
