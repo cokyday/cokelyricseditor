@@ -1,0 +1,7 @@
+{
+  "name": "Cokelyrics Sync - An Experimental Japanese Song Transcriber.",
+  "description": "Cokelyrics Sync - An Experimental Japanese Song Transcriber.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+
