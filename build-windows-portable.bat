@@ -42,6 +42,7 @@ if errorlevel 1 goto :err_desktop_build
 
 echo.
 echo [4/4] Mengemas menjadi Windows Portable .exe...
+set "CSC_IDENTITY_AUTO_DISCOVERY=false"
 if exist "node_modules\.bin\electron-builder.cmd" goto :run_local_eb
 call npx --yes electron-builder --config electron-builder.yml --win portable
 if errorlevel 1 goto :err_package_exe

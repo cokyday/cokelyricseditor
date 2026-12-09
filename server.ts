@@ -9,7 +9,8 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import kuromoji from 'kuromoji';
 import * as wanakana from 'wanakana';
-import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+import { Type, ThinkingLevel } from '@google/genai';
+import { createMultiProviderAiClient, hasAnyConfiguredAiProvider } from './src/utils/multiAiProvider';
 
 const execFileAsync = promisify(execFile);
 
@@ -94,32 +95,7 @@ const PORT = process.env.NODE_ENV === 'production' ? (Number(process.env.PORT) |
 app.use(express.json({ limit: '100mb' }));
 app.use(express.urlencoded({ limit: '100mb', extended: true }));
 
-let cachedAiKey = '';
-let cachedAiInstance: GoogleGenAI | null = null;
-
-function getAiClient(): GoogleGenAI {
-  loadPortableEnv();
-  const key = (process.env.GEMINI_API_KEY || '').trim();
-  if (!cachedAiInstance || cachedAiKey !== key) {
-    cachedAiKey = key;
-    cachedAiInstance = new GoogleGenAI({
-      apiKey: key || undefined,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-  }
-  return cachedAiInstance;
-}
-
-const ai = {
-  models: {
-    generateContent: (...args: Parameters<GoogleGenAI['models']['generateContent']>) =>
-      getAiClient().models.generateContent(...args),
-  },
-};
+const ai = createMultiProviderAiClient(loadPortableEnv);
 
 function isFatalApiError(err: any): boolean {
   const msg = String(err?.message || '').toLowerCase();
@@ -1317,7 +1293,8 @@ async function refineNoAiDraftWithAi(
     fallbackFileUri?: string;
   }
 ): Promise<{ lines: DraftLyricLine[]; refinedByAi: boolean; refinedModel?: string; usedAudio: boolean; quotaHit?: boolean }> {
-  if (!Array.isArray(draftLines) || draftLines.length === 0 || !process.env.GEMINI_API_KEY) {
+  loadPortableEnv();
+  if (!Array.isArray(draftLines) || draftLines.length === 0 || !hasAnyConfiguredAiProvider()) {
     return { lines: draftLines, refinedByAi: false, usedAudio: false };
   }
 
@@ -2289,11 +2266,12 @@ ${referenceLines.map((rl, idx) => `[${idx}] ${rl}`).join('\n')}`
         };
 
     loadPortableEnv();
-    if (!parsed && !process.env.GEMINI_API_KEY) {
-      lastError = new Error('GEMINI_API_KEY is not configured. Please add GEMINI_API_KEY in .env (next to the app .exe or in Vercel Environment Variables).');
+    const hasAiProvider = hasAnyConfiguredAiProvider();
+    if (!parsed && !hasAiProvider) {
+      lastError = new Error('No AI API key configured. Add GEMINI_API_KEY, GROQ_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, or CUSTOM_AI_BASE_URL in .env (next to the app .exe or in Vercel Environment Variables).');
     }
 
-    if (!parsed && process.env.GEMINI_API_KEY) for (const cfgEntry of candidateModels) {
+    if (!parsed && hasAiProvider) for (const cfgEntry of candidateModels) {
       try {
         console.log(`Attempting audio transcription Pass-1 with model: ${cfgEntry.model}`);
         const modelConfig: any = {

@@ -21,10 +21,29 @@ function ensureAndResolvePortableEnv(portableDir) {
   const candidateEnvPath = path.join(portableDir, '.env');
   if (!fs.existsSync(candidateEnvPath)) {
     const starterEnvContent = [
-      '# Letakkan GEMINI_API_KEY Anda di bawah ini untuk mengaktifkan Transcribe AI & AI Translate.',
+      '# Konfigurasi AI Opsional (cukup isi SALAH SATU key di bawah ini untuk mengaktifkan Transcribe AI & AI Translate).',
       '# File .env ini berada tepat di sebelah file .exe portable Anda dan bisa diedit dengan Notepad kapan saja.',
-      '# Contoh: GEMINI_API_KEY="AIzaSy..."',
+      '# Jika dibiarkan kosong semua, aplikasi tetap bisa dipakai manual / No-AI (Wiki, LRCLIB, caption YouTube, import .LRC/.VTT).',
+      '',
+      '# Pilihan provider utama: auto | gemini | groq | openrouter | openai | custom',
+      'AI_PROVIDER="auto"',
+      '',
+      '# 1. Google Gemini (https://aistudio.google.com/apikey)',
       'GEMINI_API_KEY=""',
+      '',
+      '# 2. Groq - Ada tier gratis untuk Whisper + Llama (https://console.groq.com/keys)',
+      'GROQ_API_KEY=""',
+      '',
+      '# 3. OpenRouter (https://openrouter.ai/keys)',
+      'OPENROUTER_API_KEY=""',
+      '',
+      '# 4. OpenAI (https://platform.openai.com/api-keys)',
+      'OPENAI_API_KEY=""',
+      '',
+      '# 5. AI Lokal / Custom OpenAI-compatible (misal Ollama: http://127.0.0.1:11434/v1)',
+      'CUSTOM_AI_BASE_URL=""',
+      'CUSTOM_AI_API_KEY=""',
+      'CUSTOM_AI_MODEL=""',
       '',
     ].join('\n');
     try {
