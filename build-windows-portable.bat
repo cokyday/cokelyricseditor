@@ -57,7 +57,7 @@ if not exist "dist-desktop\.env" copy ".env.example" "dist-desktop\.env" >nul 2>
 echo.
 echo ============================================================
 echo   SELESAI! File portable ada di folder: dist-desktop\
-echo   Letakkan file .env berisi GEMINI_API_KEY di sebelah .exe
+echo   Buka .exe lalu isi key AI lewat tombol "API Key" atau file .env
 echo ============================================================
 explorer "dist-desktop"
 pause

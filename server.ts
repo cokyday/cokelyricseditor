@@ -10,7 +10,13 @@ import dotenv from 'dotenv';
 import kuromoji from 'kuromoji';
 import * as wanakana from 'wanakana';
 import { Type, ThinkingLevel } from '@google/genai';
-import { createMultiProviderAiClient, hasAnyConfiguredAiProvider } from './src/utils/multiAiProvider';
+import {
+  createMultiProviderAiClient,
+  hasAnyConfiguredAiProvider,
+  getAiConfigStatusSummary,
+  validateSafeAiBaseUrl,
+  cleanEnvKey,
+} from './src/utils/multiAiProvider';
 
 const execFileAsync = promisify(execFile);
 
@@ -10143,6 +10149,184 @@ app.get('/api/search-open-lyrics', async (req, res) => {
       success: false,
       results: [],
       error: 'Open database is temporarily busy. Please use "Local Acoustic Aligner" or paste your lyrics/LRC file below.',
+    });
+  }
+});
+
+const ALLOWED_AI_PROVIDERS = new Set(['auto', 'gemini', 'groq', 'openrouter', 'openai', 'custom']);
+
+function resolveWritableEnvPath(): string {
+  const candidates = resolvePortableEnvPaths();
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // Continue checking
+    }
+  }
+  return candidates[0] || path.join(process.cwd(), '.env');
+}
+
+function isLocalEnvEditableRequest(req: express.Request): boolean {
+  if (Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION)) {
+    return false;
+  }
+  const host = String(req.hostname || '').toLowerCase();
+  const isLocalHostHeader = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  const remote = String(req.socket?.remoteAddress || req.ip || '').trim();
+  const isLoopbackIp = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  return isLocalHostHeader && isLoopbackIp;
+}
+
+function sanitizeEnvValue(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/[\r\n\0"']/g, '')
+    .trim();
+}
+
+function upsertEnvFileValues(filePath: string, updates: Record<string, string>): void {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  let existingLines: string[] = [];
+  if (fs.existsSync(filePath)) {
+    existingLines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+  }
+
+  const remainingKeys = new Set(Object.keys(updates));
+  const nextLines = existingLines.map((line) => {
+    const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/);
+    if (match && remainingKeys.has(match[1])) {
+      const key = match[1];
+      remainingKeys.delete(key);
+      return `${key}="${updates[key]}"`;
+    }
+    return line;
+  });
+
+  if (remainingKeys.size > 0) {
+    if (nextLines.length > 0 && nextLines[nextLines.length - 1].trim() !== '') {
+      nextLines.push('');
+    }
+    for (const key of remainingKeys) {
+      nextLines.push(`${key}="${updates[key]}"`);
+    }
+  }
+
+  const finalContent = `${nextLines.join('\n').replace(/\n+$/, '')}\n`;
+  fs.writeFileSync(filePath, finalContent, 'utf8');
+
+  for (const [key, value] of Object.entries(updates)) {
+    process.env[key] = value;
+  }
+  loadPortableEnv();
+}
+
+app.get('/api/ai-config', (req, res) => {
+  loadPortableEnv();
+  const canEditLocalEnv = isLocalEnvEditableRequest(req);
+  const summary = getAiConfigStatusSummary();
+  return res.json({
+    success: true,
+    canEditLocalEnv,
+    ...summary,
+  });
+});
+
+app.post('/api/ai-config', (req, res) => {
+  if (!isLocalEnvEditableRequest(req)) {
+    return res.status(403).json({
+      success: false,
+      error:
+        'In-app .env editing is only active in the local desktop app or localhost. For cloud deployments (Vercel), configure keys in Environment Variables.',
+    });
+  }
+
+  try {
+    loadPortableEnv();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+
+    const requestedProvider = String(body.aiProvider ?? process.env.AI_PROVIDER ?? 'auto')
+      .trim()
+      .toLowerCase();
+    if (!ALLOWED_AI_PROVIDERS.has(requestedProvider)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid AI_PROVIDER selection.',
+      });
+    }
+
+    const updates: Record<string, string> = {
+      AI_PROVIDER: requestedProvider,
+    };
+
+    const resolveSecretUpdate = (
+      envKey: string,
+      inputField: string,
+      clearField: string
+    ) => {
+      if (body[clearField] === true) {
+        updates[envKey] = '';
+        return;
+      }
+      const nextVal = sanitizeEnvValue(body[inputField]);
+      if (nextVal) {
+        updates[envKey] = nextVal;
+      } else {
+        updates[envKey] = cleanEnvKey(process.env[envKey]);
+      }
+    };
+
+    resolveSecretUpdate('GEMINI_API_KEY', 'geminiApiKey', 'clearGemini');
+    resolveSecretUpdate('GROQ_API_KEY', 'groqApiKey', 'clearGroq');
+    resolveSecretUpdate('OPENROUTER_API_KEY', 'openrouterApiKey', 'clearOpenrouter');
+    resolveSecretUpdate('OPENAI_API_KEY', 'openaiApiKey', 'clearOpenai');
+
+    if (body.clearCustom === true) {
+      updates.CUSTOM_AI_BASE_URL = '';
+      updates.CUSTOM_AI_MODEL = '';
+      updates.CUSTOM_AI_API_KEY = '';
+    } else {
+      if (typeof body.customBaseUrl === 'string') {
+        const rawCustomUrl = sanitizeEnvValue(body.customBaseUrl);
+        if (rawCustomUrl) {
+          const validatedUrl = validateSafeAiBaseUrl(rawCustomUrl);
+          if (!validatedUrl) {
+            return res.status(400).json({
+              success: false,
+              error:
+                'Invalid or unsafe Custom AI Base URL. Use a public https:// URL or http://127.0.0.1 / http://localhost for local AI servers.',
+            });
+          }
+          updates.CUSTOM_AI_BASE_URL = validatedUrl;
+        } else {
+          updates.CUSTOM_AI_BASE_URL = '';
+        }
+      }
+
+      if (typeof body.customModel === 'string') {
+        updates.CUSTOM_AI_MODEL = sanitizeEnvValue(body.customModel);
+      }
+
+      resolveSecretUpdate('CUSTOM_AI_API_KEY', 'customApiKey', 'clearCustomApiKey');
+    }
+
+    const envFilePath = resolveWritableEnvPath();
+    upsertEnvFileValues(envFilePath, updates);
+
+    const summary = getAiConfigStatusSummary();
+    return res.json({
+      success: true,
+      canEditLocalEnv: true,
+      ...summary,
+    });
+  } catch (err: any) {
+    console.error('Failed to update local .env configuration:', err);
+    return res.status(500).json({
+      success: false,
+      error: 'Failed to save configuration to local .env file. Ensure the application folder is writable.',
     });
   }
 });

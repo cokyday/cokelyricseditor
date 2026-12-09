@@ -1507,13 +1507,6 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
             )}
           </p>
         </div>
-
-        {hasInstTrack && (
-          <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-950/50 border border-emerald-500/40 text-emerald-300 text-xs font-semibold shrink-0">
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Auto-synced to Karaoke Tester &amp; JSON</span>
-          </div>
-        )}
       </div>
 
       {/* Section 1: Find or Link / Upload Instrumental Source */}

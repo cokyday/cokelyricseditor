@@ -6,6 +6,7 @@ import { ManualTranscriberPage, ManualTranscriberPageHandle } from './components
 import { YouTubeMiniPlayer, YouTubeMiniPlayerHandle } from './components/YouTubeMiniPlayer';
 import { InstrumentalStudioPage, InstrumentalPatch } from './components/InstrumentalStudioPage';
 import { JsonExportModal } from './components/JsonExportModal';
+import { AiConfigModal } from './components/AiConfigModal';
 import { KonamiEasterEgg } from './components/KonamiEasterEgg';
 import { generateSyntheticPeaks, getAudioDurationAndPeaks, formatSeconds, recalculateAndCalibrateTimings } from './utils/audioHelpers';
 import { mapMainToInstrumentalTime, normalizeSceneMarkers } from './utils/instrumentalSync';
@@ -39,6 +40,7 @@ import {
   CheckCircle2,
   FolderOpen,
   Save,
+  KeyRound,
 } from 'lucide-react';
 
 const initialEmptyProject: KaraokeProject = {
@@ -109,6 +111,7 @@ export default function App() {
   // Modals & Vocal / No-Vocal toggle
   const [isTranscribeOpen, setIsTranscribeOpen] = useState<boolean>(false);
   const [isJsonModalOpen, setIsJsonModalOpen] = useState<boolean>(false);
+  const [isAiConfigOpen, setIsAiConfigOpen] = useState<boolean>(false);
   const [isInstrumentalMode, setIsInstrumentalMode] = useState<boolean>(false);
   const [instVolume, setInstVolume] = useState<number>(100);
   const [instEmbedError, setInstEmbedError] = useState<number | null>(null);
@@ -1475,6 +1478,16 @@ export default function App() {
             />
 
             <button
+              type="button"
+              onClick={() => setIsAiConfigOpen(true)}
+              className="px-3 py-1.5 text-xs font-semibold text-zinc-200 bg-zinc-800 hover:bg-zinc-700 hover:text-white border border-zinc-700 hover:border-amber-500/50 rounded-xl flex items-center gap-1.5 transition active:scale-95 shadow-sm cursor-pointer"
+              title="Configure AI API Keys"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+              <span>API Key</span>
+            </button>
+
+            <button
               onClick={() => appProjectFileInputRef.current?.click()}
               className="px-3 py-1.5 text-xs font-semibold text-zinc-200 bg-zinc-800 hover:bg-zinc-700 hover:text-white border border-zinc-700 hover:border-pink-500/50 rounded-xl flex items-center gap-1.5 transition active:scale-95 shadow-sm cursor-pointer"
               title="Load project or 3rd-party transcript (.json, .vtt, .srt, .lrc, .ass, .sbv, .xml, .csv, .tsv, .txt)"
@@ -2067,6 +2080,20 @@ export default function App() {
           isOpen={isJsonModalOpen}
           onClose={() => setIsJsonModalOpen(false)}
           project={project}
+        />
+      )}
+
+      {isAiConfigOpen && (
+        <AiConfigModal
+          isOpen={isAiConfigOpen}
+          onClose={() => setIsAiConfigOpen(false)}
+          onConfigSaved={(summary) => {
+            const label =
+              summary.activeProviders.length > 0
+                ? summary.activeProviders.map((p) => p.toUpperCase()).join(', ')
+                : 'Manual / No-AI Mode';
+            showNotification(`API Key saved (${label})`);
+          }}
         />
       )}
 

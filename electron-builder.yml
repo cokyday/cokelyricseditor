@@ -37,4 +37,4 @@ win:
       arch:
         - x64
 portable:
-  artifactName: CokeSync-Karaoke-Portable.exe
+  artifactName: cokelyrics sync-song transcriber portable.exe

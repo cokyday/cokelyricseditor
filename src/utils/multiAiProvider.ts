@@ -20,10 +20,16 @@ export interface GenerateContentLikeResult {
 
 const PLACEHOLDER_KEYS = new Set(['', 'MY_GEMINI_API_KEY', 'YOUR_API_KEY', 'NONE', 'NULL']);
 
-function cleanEnvKey(val: string | undefined): string {
+export function cleanEnvKey(val: string | undefined): string {
   const trimmed = (val || '').trim().replace(/^["']|["']$/g, '').trim();
   if (!trimmed || PLACEHOLDER_KEYS.has(trimmed.toUpperCase())) return '';
   return trimmed;
+}
+
+export function maskSecret(secret: string): string {
+  if (!secret) return '';
+  if (secret.length <= 8) return '••••' + secret.slice(-2);
+  return `${secret.slice(0, 4)}••••${secret.slice(-4)}`;
 }
 
 export function validateSafeAiBaseUrl(rawUrl: string | undefined): string | null {
@@ -77,6 +83,38 @@ export function getConfiguredAiProviders(): AiProviderId[] {
 
 export function hasAnyConfiguredAiProvider(): boolean {
   return getConfiguredAiProviders().length > 0;
+}
+
+export function getAiConfigStatusSummary() {
+  const geminiKey = cleanEnvKey(process.env.GEMINI_API_KEY);
+  const groqKey = cleanEnvKey(process.env.GROQ_API_KEY);
+  const openrouterKey = cleanEnvKey(process.env.OPENROUTER_API_KEY);
+  const openaiKey = cleanEnvKey(process.env.OPENAI_API_KEY);
+  const customBaseUrl = validateSafeAiBaseUrl(process.env.CUSTOM_AI_BASE_URL) || '';
+  const customApiKey = cleanEnvKey(process.env.CUSTOM_AI_API_KEY);
+  const customModel = (process.env.CUSTOM_AI_MODEL || '').trim();
+  const rawPreferred = (process.env.AI_PROVIDER || 'auto').trim().toLowerCase();
+  const aiProvider = ['auto', 'gemini', 'groq', 'openrouter', 'openai', 'custom'].includes(rawPreferred)
+    ? rawPreferred
+    : 'auto';
+
+  return {
+    aiProvider,
+    activeProviders: getConfiguredAiProviders(),
+    providers: {
+      gemini: { configured: Boolean(geminiKey), masked: maskSecret(geminiKey) },
+      groq: { configured: Boolean(groqKey), masked: maskSecret(groqKey) },
+      openrouter: { configured: Boolean(openrouterKey), masked: maskSecret(openrouterKey) },
+      openai: { configured: Boolean(openaiKey), masked: maskSecret(openaiKey) },
+      custom: {
+        configured: Boolean(customBaseUrl),
+        baseUrl: customBaseUrl,
+        model: customModel,
+        hasApiKey: Boolean(customApiKey),
+        maskedApiKey: maskSecret(customApiKey),
+      },
+    },
+  };
 }
 
 function getProviderConfig(provider: AiProviderId): {
