@@ -319,7 +319,6 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
   const [zoomLevel, setZoomLevel] = useState<number>(1);
   const [wheelMode, setWheelMode] = useState<'zoom' | 'pan'>('zoom');
   const [selectedMarkerId, setSelectedMarkerId] = useState<string | null>(null);
-  const [pendingSceneStart, setPendingSceneStart] = useState<number | null>(null);
 
   // Audio waveform graphs for both bars (dual peaks + rms arrays)
   const [mainWaveData, setMainWaveData] = useState<WaveformData | null>(null);
@@ -1392,31 +1391,6 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
       instrumentalSceneMarkers: [...sceneMarkers, newMarker],
     });
     onNotify(`Added scene break ${formatCompareTime(start)} – ${formatCompareTime(end)}`);
-  };
-
-  const handleToggleMarkSceneRange = () => {
-    if (pendingSceneStart === null) {
-      setPendingSceneStart(Number(mainTimeRef.current.toFixed(2)));
-      return;
-    }
-    const s = Math.min(pendingSceneStart, mainTimeRef.current);
-    const e = Math.max(pendingSceneStart, mainTimeRef.current);
-    setPendingSceneStart(null);
-    if (e - s < 0.2) {
-      onNotify('Scene start and end are too close (< 0.2s). Play forward to mark the end of the extra scene.');
-      return;
-    }
-    const newMarker: InstrumentalSceneMarker = {
-      id: `scene-${Date.now()}`,
-      label: `Scene ${sceneMarkers.length + 1}`,
-      mainStartTime: Number(s.toFixed(2)),
-      mainEndTime: Number(e.toFixed(2)),
-    };
-    setSelectedMarkerId(newMarker.id);
-    applyPatch({
-      instrumentalSceneMarkers: [...sceneMarkers, newMarker],
-    });
-    onNotify(`Scene break locked: ${formatCompareTime(s)} – ${formatCompareTime(e)}`);
   };
 
   const updateMarkerField = (
@@ -2576,20 +2550,6 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={handleToggleMarkSceneRange}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition whitespace-nowrap cursor-pointer ${
-                  pendingSceneStart !== null
-                    ? 'bg-amber-500 text-zinc-950 border-amber-400'
-                    : 'bg-zinc-950 hover:bg-zinc-800 text-amber-300 border-amber-500/40'
-                }`}
-              >
-                {pendingSceneStart !== null
-                  ? `Finish Scene @ ${formatCompareTime(mainTime)} (from ${formatCompareTime(pendingSceneStart)})`
-                  : 'Mark Scene Start → End'}
-              </button>
-
-              <button
-                type="button"
                 onClick={handleAddSceneMarkerAtPlayhead}
                 className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap cursor-pointer"
               >
@@ -2602,8 +2562,7 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
           {sceneMarkers.length === 0 ? (
             <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 text-center text-xs text-zinc-500">
               No mid-song MV scene markers yet. Play until an extra scene starts in the MV and click{' '}
-              <strong className="text-amber-300">Add Scene Marker (+5s)</strong> or{' '}
-              <strong className="text-amber-300">Mark Scene Start → End</strong>.
+              <strong className="text-amber-300">Add Scene Marker (+5s)</strong>.
             </div>
           ) : (
             <div className="divide-y divide-zinc-800 border border-zinc-800 rounded-xl bg-zinc-950 overflow-hidden">
