@@ -25,7 +25,7 @@ function ensureAndResolvePortableEnv(portableDir) {
       '# File .env ini berada tepat di sebelah file .exe portable Anda dan bisa diedit dengan Notepad kapan saja.',
       '# Jika dibiarkan kosong semua, aplikasi tetap bisa dipakai manual / No-AI (Wiki, LRCLIB, caption YouTube, import .LRC/.VTT).',
       '',
-      '# Pilihan provider utama: auto | gemini | groq | openrouter | openai | custom',
+      '# Pilihan provider utama: auto | gemini | groq | openrouter | openai | custom | whisper',
       'AI_PROVIDER="auto"',
       '',
       '# 1. Google Gemini (https://aistudio.google.com/apikey)',
@@ -44,6 +44,10 @@ function ensureAndResolvePortableEnv(portableDir) {
       'CUSTOM_AI_BASE_URL=""',
       'CUSTOM_AI_API_KEY=""',
       'CUSTOM_AI_MODEL=""',
+      '',
+      '# 6. Offline Whisper Server (misal faster-whisper-server / Speaches: http://127.0.0.1:8000/v1)',
+      'LOCAL_WHISPER_BASE_URL=""',
+      'LOCAL_WHISPER_MODEL="Systran/faster-whisper-small"',
       '',
     ].join('\n');
     try {

@@ -1,6 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 
-export type AiProviderId = 'gemini' | 'groq' | 'openrouter' | 'openai' | 'custom';
+export type AiProviderId = 'gemini' | 'groq' | 'openrouter' | 'openai' | 'custom' | 'whisper';
 
 export interface GenerateContentLikeParams {
   model: string;
@@ -66,6 +66,7 @@ export function getConfiguredAiProviders(): AiProviderId[] {
   const openrouterKey = cleanEnvKey(process.env.OPENROUTER_API_KEY);
   const openaiKey = cleanEnvKey(process.env.OPENAI_API_KEY);
   const customBaseUrl = validateSafeAiBaseUrl(process.env.CUSTOM_AI_BASE_URL);
+  const whisperBaseUrl = validateSafeAiBaseUrl(process.env.LOCAL_WHISPER_BASE_URL);
 
   const available: AiProviderId[] = [];
   if (geminiKey) available.push('gemini');
@@ -73,6 +74,7 @@ export function getConfiguredAiProviders(): AiProviderId[] {
   if (openrouterKey) available.push('openrouter');
   if (openaiKey) available.push('openai');
   if (customBaseUrl) available.push('custom');
+  if (whisperBaseUrl) available.push('whisper');
 
   const preferredRaw = (process.env.AI_PROVIDER || 'auto').trim().toLowerCase() as AiProviderId | 'auto';
   if (preferredRaw !== 'auto' && available.includes(preferredRaw)) {
@@ -93,8 +95,12 @@ export function getAiConfigStatusSummary() {
   const customBaseUrl = validateSafeAiBaseUrl(process.env.CUSTOM_AI_BASE_URL) || '';
   const customApiKey = cleanEnvKey(process.env.CUSTOM_AI_API_KEY);
   const customModel = (process.env.CUSTOM_AI_MODEL || '').trim();
+  const localWhisperBaseUrl = validateSafeAiBaseUrl(process.env.LOCAL_WHISPER_BASE_URL) || '';
+  const localWhisperModel =
+    (process.env.LOCAL_WHISPER_MODEL || process.env.CUSTOM_WHISPER_MODEL || '').trim() ||
+    'Systran/faster-whisper-small';
   const rawPreferred = (process.env.AI_PROVIDER || 'auto').trim().toLowerCase();
-  const aiProvider = ['auto', 'gemini', 'groq', 'openrouter', 'openai', 'custom'].includes(rawPreferred)
+  const aiProvider = ['auto', 'gemini', 'groq', 'openrouter', 'openai', 'custom', 'whisper'].includes(rawPreferred)
     ? rawPreferred
     : 'auto';
 
@@ -112,6 +118,11 @@ export function getAiConfigStatusSummary() {
         model: customModel,
         hasApiKey: Boolean(customApiKey),
         maskedApiKey: maskSecret(customApiKey),
+      },
+      whisper: {
+        configured: Boolean(localWhisperBaseUrl),
+        baseUrl: localWhisperBaseUrl,
+        model: localWhisperModel,
       },
     },
   };
@@ -158,6 +169,19 @@ function getProviderConfig(provider: AiProviderId): {
         chatModel: (process.env.CUSTOM_AI_MODEL || '').trim() || 'llama3.1',
         audioModel: (process.env.CUSTOM_AI_AUDIO_MODEL || process.env.CUSTOM_AI_MODEL || '').trim() || 'whisper-1',
         whisperModel: (process.env.CUSTOM_WHISPER_MODEL || '').trim() || 'whisper-1',
+      };
+    }
+    case 'whisper': {
+      const safeBase = validateSafeAiBaseUrl(process.env.LOCAL_WHISPER_BASE_URL) || 'http://127.0.0.1:8000/v1';
+      const modelChoice =
+        (process.env.LOCAL_WHISPER_MODEL || process.env.CUSTOM_WHISPER_MODEL || '').trim() ||
+        'Systran/faster-whisper-small';
+      return {
+        baseUrl: safeBase,
+        apiKey: cleanEnvKey(process.env.CUSTOM_AI_API_KEY) || 'local-ai',
+        chatModel: '',
+        audioModel: modelChoice,
+        whisperModel: modelChoice,
       };
     }
     case 'gemini':
@@ -501,7 +525,8 @@ async function alignNumberedLinesWithWhisper(params: {
 
   if (lineInputs.length > 0 && params.whisper.segments.length > 0) {
     const isShortKeys = params.outputRootType === 'ARRAY';
-    const alignPrompt = `You received timestamped vocal segments heard by Whisper and ${lineInputs.length} official lyric lines.
+    if (params.chatModel) {
+      const alignPrompt = `You received timestamped vocal segments heard by Whisper and ${lineInputs.length} official lyric lines.
 Map EVERY line index "i" (0..${lineInputs.length - 1}) monotonically to its start and end seconds matching the Whisper vocal timing.
 Whisper segments:
 ${JSON.stringify(params.whisper.segments.slice(0, 180))}
@@ -509,27 +534,28 @@ ${JSON.stringify(params.whisper.segments.slice(0, 180))}
 Official lyric lines:
 ${JSON.stringify(lineInputs)}`;
 
-    const schemaHint = isShortKeys
-      ? '[{"i": number, "s": number, "e": number}]'
-      : '{"lines": [{"i": number, "startTime": number, "endTime": number}]}';
+      const schemaHint = isShortKeys
+        ? '[{"i": number, "s": number, "e": number}]'
+        : '{"lines": [{"i": number, "startTime": number, "endTime": number}]}';
 
-    try {
-      const llmAligned = await callOpenAiCompatibleChat({
-        provider: params.provider,
-        baseUrl: params.baseUrl,
-        apiKey: params.apiKey,
-        model: params.chatModel,
-        systemInstruction:
-          'Vocal lyric timestamp aligner. Align every line sequentially against Whisper audio segments.',
-        messages: [{ role: 'user', content: alignPrompt }],
-        expectJsonObject: !isShortKeys,
-        schemaHint,
-      });
-      if (llmAligned && (llmAligned.startsWith('{') || llmAligned.startsWith('['))) {
-        return llmAligned;
+      try {
+        const llmAligned = await callOpenAiCompatibleChat({
+          provider: params.provider,
+          baseUrl: params.baseUrl,
+          apiKey: params.apiKey,
+          model: params.chatModel,
+          systemInstruction:
+            'Vocal lyric timestamp aligner. Align every line sequentially against Whisper audio segments.',
+          messages: [{ role: 'user', content: alignPrompt }],
+          expectJsonObject: !isShortKeys,
+          schemaHint,
+        });
+        if (llmAligned && (llmAligned.startsWith('{') || llmAligned.startsWith('['))) {
+          return llmAligned;
+        }
+      } catch {
+        // Fall back to proportional Whisper span mapping below
       }
-    } catch {
-      // Fall back to proportional Whisper span mapping below
     }
 
     const minT = params.whisper.segments[0].start;
@@ -635,11 +661,14 @@ async function generateWithAlternativeProvider(
       if (projected) return { text: projected, providerUsed: provider };
     }
 
+    const companionChatProvider = getConfiguredAiProviders().find((p) => p !== 'whisper' && p !== 'gemini');
+    const companionChatCfg = companionChatProvider ? getProviderConfig(companionChatProvider) : null;
+
     const alignedText = await alignNumberedLinesWithWhisper({
-      provider,
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
-      chatModel: cfg.chatModel,
+      provider: companionChatProvider || provider,
+      baseUrl: companionChatCfg?.baseUrl || cfg.baseUrl,
+      apiKey: companionChatCfg?.apiKey || cfg.apiKey,
+      chatModel: cfg.chatModel || companionChatCfg?.chatModel || '',
       promptText: textPrompt,
       whisper,
       outputRootType: schemaTopType === 'ARRAY' ? 'ARRAY' : 'OBJECT',
@@ -650,6 +679,12 @@ async function generateWithAlternativeProvider(
   if (fileMedia?.fileData) {
     throw new Error(
       `${provider.toUpperCase()} cannot transcribe a remote video URL directly when raw audio extraction is unavailable. Upload an audio file or configure GEMINI_API_KEY.`
+    );
+  }
+
+  if (provider === 'whisper') {
+    throw new Error(
+      'Offline Whisper only handles audio transcription. Configure a text AI provider (Groq, Gemini, OpenRouter, OpenAI, or Ollama) for translation/text tasks.'
     );
   }
 
@@ -698,8 +733,16 @@ export function createMultiProviderAiClient(onReloadEnv: () => void) {
           throw err;
         }
 
+        const parts = normalizeGeminiContentsParts(params.contents);
+        const hasAudioOrMedia = parts.some((p) => Boolean(p.inlineData?.data || p.fileData?.fileUri));
+        const orderedProviders = hasAudioOrMedia
+          ? providers
+          : providers.some((p) => p !== 'whisper')
+            ? providers.filter((p) => p !== 'whisper')
+            : providers;
+
         let lastErr: any = null;
-        for (const provider of providers) {
+        for (const provider of orderedProviders) {
           try {
             if (provider === 'gemini') {
               const geminiKey = cleanEnvKey(process.env.GEMINI_API_KEY);

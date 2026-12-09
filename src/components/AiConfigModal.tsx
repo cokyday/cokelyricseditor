@@ -11,6 +11,7 @@ import {
   AlertCircle,
   Loader2,
   ShieldCheck,
+  Mic,
 } from 'lucide-react';
 
 export interface AiConfigSummary {
@@ -29,6 +30,11 @@ export interface AiConfigSummary {
       hasApiKey: boolean;
       maskedApiKey: string;
     };
+    whisper?: {
+      configured: boolean;
+      baseUrl: string;
+      model: string;
+    };
   };
 }
 
@@ -46,7 +52,8 @@ const PROVIDER_OPTIONS = [
   { value: 'gemini', label: 'Google Gemini' },
   { value: 'openrouter', label: 'OpenRouter' },
   { value: 'openai', label: 'OpenAI (Whisper + GPT)' },
-  { value: 'custom', label: 'Local / Custom AI (Ollama / LM Studio)' },
+  { value: 'custom', label: 'Local / Custom Text AI (Ollama / LM Studio)' },
+  { value: 'whisper', label: 'Offline Whisper Only (Local audio transcription)' },
 ];
 
 const PROVIDER_TABS: Array<{ id: SpecificProviderKey; shortLabel: string }> = [
@@ -55,6 +62,57 @@ const PROVIDER_TABS: Array<{ id: SpecificProviderKey; shortLabel: string }> = [
   { id: 'openrouter', shortLabel: 'OpenRouter' },
   { id: 'openai', shortLabel: 'OpenAI' },
   { id: 'custom', shortLabel: 'Local / Custom' },
+];
+
+const WHISPER_MODEL_PRESETS = [
+  {
+    value: 'Systran/faster-whisper-small',
+    label: 'Small (~500 MB) — Recommended balance for Japanese (faster-whisper / Speaches)',
+  },
+  {
+    value: 'Systran/faster-whisper-base',
+    label: 'Base (~150 MB) — Fast & lightweight for low-RAM PCs (faster-whisper / Speaches)',
+  },
+  {
+    value: 'Systran/faster-whisper-tiny',
+    label: 'Tiny (~75 MB) — Fastest speed, basic accuracy (faster-whisper / Speaches)',
+  },
+  {
+    value: 'Systran/faster-whisper-medium',
+    label: 'Medium (~1.5 GB) — High accuracy for vocals (faster-whisper / Speaches)',
+  },
+  {
+    value: 'Systran/faster-whisper-large-v3-turbo',
+    label: 'Large-v3-Turbo (~1.6 GB) — Fast + High accuracy (faster-whisper / Speaches)',
+  },
+  {
+    value: 'Systran/faster-whisper-large-v3',
+    label: 'Large-v3 (~3 GB) — Best accuracy, GPU recommended (faster-whisper / Speaches)',
+  },
+  {
+    value: 'whisper-1',
+    label: 'whisper-1 — Standard default alias (LocalAI / OpenAI-compatible)',
+  },
+  {
+    value: 'small',
+    label: 'small — Short model name (whisper.cpp / custom server)',
+  },
+  {
+    value: 'medium',
+    label: 'medium — Short model name (whisper.cpp / custom server)',
+  },
+  {
+    value: 'large-v3',
+    label: 'large-v3 — Short model name (whisper.cpp / custom server)',
+  },
+];
+
+const WHISPER_PRESET_VALUES = new Set(WHISPER_MODEL_PRESETS.map((m) => m.value));
+
+const WHISPER_URL_PRESETS = [
+  { label: 'Speaches / faster-whisper (:8000)', url: 'http://127.0.0.1:8000/v1' },
+  { label: 'LocalAI (:8080)', url: 'http://127.0.0.1:8080/v1' },
+  { label: 'whisper.cpp (:8178)', url: 'http://127.0.0.1:8178/v1' },
 ];
 
 export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, onConfigSaved }) => {
@@ -75,12 +133,17 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
   const [customModel, setCustomModel] = useState<string>('');
   const [customApiKey, setCustomApiKey] = useState<string>('');
 
+  const [localWhisperBaseUrl, setLocalWhisperBaseUrl] = useState<string>('');
+  const [localWhisperModelSelect, setLocalWhisperModelSelect] = useState<string>('Systran/faster-whisper-small');
+  const [localWhisperCustomModel, setLocalWhisperCustomModel] = useState<string>('');
+
   const [clearGemini, setClearGemini] = useState<boolean>(false);
   const [clearGroq, setClearGroq] = useState<boolean>(false);
   const [clearOpenrouter, setClearOpenrouter] = useState<boolean>(false);
   const [clearOpenai, setClearOpenai] = useState<boolean>(false);
   const [clearCustom, setClearCustom] = useState<boolean>(false);
   const [clearCustomApiKey, setClearCustomApiKey] = useState<boolean>(false);
+  const [clearLocalWhisper, setClearLocalWhisper] = useState<boolean>(false);
 
   const [showKey, setShowKey] = useState<Record<string, boolean>>({});
 
@@ -90,11 +153,25 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
     setAiProvider(nextProvider);
     if (nextProvider !== 'auto' && ['groq', 'gemini', 'openrouter', 'openai', 'custom'].includes(nextProvider)) {
       setViewedProvider(nextProvider as SpecificProviderKey);
-    } else if (data.activeProviders.length > 0 && ['groq', 'gemini', 'openrouter', 'openai', 'custom'].includes(data.activeProviders[0])) {
-      setViewedProvider(data.activeProviders[0] as SpecificProviderKey);
+    } else {
+      const firstSpecific = data.activeProviders.find((p) => p !== 'whisper') as SpecificProviderKey | undefined;
+      if (firstSpecific) {
+        setViewedProvider(firstSpecific);
+      }
     }
     setCustomBaseUrl(data.providers.custom.baseUrl || '');
     setCustomModel(data.providers.custom.model || '');
+    setLocalWhisperBaseUrl(data.providers.whisper?.baseUrl || '');
+
+    const loadedWhisperModel = data.providers.whisper?.model || 'Systran/faster-whisper-small';
+    if (WHISPER_PRESET_VALUES.has(loadedWhisperModel)) {
+      setLocalWhisperModelSelect(loadedWhisperModel);
+      setLocalWhisperCustomModel('');
+    } else {
+      setLocalWhisperModelSelect('__custom__');
+      setLocalWhisperCustomModel(loadedWhisperModel);
+    }
+
     setGeminiKey('');
     setGroqKey('');
     setOpenrouterKey('');
@@ -106,6 +183,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
     setClearOpenai(false);
     setClearCustom(false);
     setClearCustomApiKey(false);
+    setClearLocalWhisper(false);
   };
 
   useEffect(() => {
@@ -147,10 +225,15 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
 
   const handleProviderPriorityChange = (nextVal: string) => {
     setAiProvider(nextVal);
-    if (nextVal !== 'auto') {
+    if (nextVal !== 'auto' && nextVal !== 'whisper') {
       setViewedProvider(nextVal as SpecificProviderKey);
     }
   };
+
+  const resolvedWhisperModelToSave =
+    localWhisperModelSelect === '__custom__'
+      ? localWhisperCustomModel.trim() || 'whisper-1'
+      : localWhisperModelSelect;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -179,6 +262,9 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
           customApiKey: customApiKey.trim() || undefined,
           clearCustom,
           clearCustomApiKey,
+          localWhisperBaseUrl: clearLocalWhisper ? '' : localWhisperBaseUrl.trim(),
+          localWhisperModel: clearLocalWhisper ? '' : resolvedWhisperModelToSave,
+          clearLocalWhisper,
         }),
       });
 
@@ -434,8 +520,8 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                 )}
               </div>
 
-              {/* Dynamic Provider Input Panel (updates immediately from AI_PROVIDER selection or tab) */}
-              {activeDetailProvider === 'groq' &&
+              {/* Dynamic Provider Input Panel (hidden when 'whisper' mode is focused cleanly on the bottom card) */}
+              {aiProvider !== 'whisper' && activeDetailProvider === 'groq' &&
                 renderSecretCard({
                   id: 'groq',
                   title: 'Groq API Key (Whisper + Llama — Free tier available)',
@@ -452,7 +538,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                   disabled: !canEdit,
                 })}
 
-              {activeDetailProvider === 'gemini' &&
+              {aiProvider !== 'whisper' && activeDetailProvider === 'gemini' &&
                 renderSecretCard({
                   id: 'gemini',
                   title: 'Google Gemini API Key',
@@ -469,7 +555,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                   disabled: !canEdit,
                 })}
 
-              {activeDetailProvider === 'openrouter' &&
+              {aiProvider !== 'whisper' && activeDetailProvider === 'openrouter' &&
                 renderSecretCard({
                   id: 'openrouter',
                   title: 'OpenRouter API Key',
@@ -486,7 +572,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                   disabled: !canEdit,
                 })}
 
-              {activeDetailProvider === 'openai' &&
+              {aiProvider !== 'whisper' && activeDetailProvider === 'openai' &&
                 renderSecretCard({
                   id: 'openai',
                   title: 'OpenAI API Key (Whisper + GPT)',
@@ -503,7 +589,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                   disabled: !canEdit,
                 })}
 
-              {activeDetailProvider === 'custom' && (
+              {aiProvider !== 'whisper' && activeDetailProvider === 'custom' && (
                 <div className="p-4 rounded-xl bg-zinc-950/90 border border-zinc-800 space-y-3">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="flex items-start gap-2">
@@ -511,7 +597,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                       <div>
                         <div className="flex items-center gap-2">
                           <span className="text-xs font-bold text-zinc-100">
-                            Local / Custom AI Server (Ollama, LM Studio)
+                            Local / Custom Text AI Server (Ollama, LM Studio)
                           </span>
                           <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-amber-300 font-mono text-[10px]">
                             CUSTOM_AI_BASE_URL
@@ -611,6 +697,134 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                   </div>
                 </div>
               )}
+
+              {/* Dedicated Offline Whisper Section at Bottom */}
+              <div className="p-4 rounded-xl bg-zinc-950/90 border border-cyan-500/30 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex items-start gap-2">
+                    <Mic className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-bold text-zinc-100">
+                          Offline Whisper (Local Audio Transcriber)
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-cyan-300 font-mono text-[10px]">
+                          LOCAL_WHISPER_MODEL
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-zinc-400">
+                        Pick a preset Whisper model below to transcribe audio 100% offline with zero typing errors.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {status?.providers.whisper?.configured && !clearLocalWhisper ? (
+                      <>
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-950/70 border border-emerald-500/40 text-emerald-300 text-[11px] font-mono">
+                          Configured
+                        </span>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => setClearLocalWhisper(true)}
+                            className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-red-950/60 hover:text-red-300 text-zinc-400 text-[11px] flex items-center gap-1 transition cursor-pointer"
+                            title="Remove Offline Whisper configuration"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Remove</span>
+                          </button>
+                        )}
+                      </>
+                    ) : clearLocalWhisper ? (
+                      <button
+                        type="button"
+                        onClick={() => setClearLocalWhisper(false)}
+                        className="px-2 py-0.5 rounded-md bg-red-950/70 border border-red-500/40 text-red-300 text-[11px] cursor-pointer"
+                      >
+                        Marked for removal (click to undo)
+                      </button>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-800 text-zinc-500 text-[11px]">
+                        Optional
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Quick Server URL Presets */}
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="block text-[11px] font-mono text-zinc-400">
+                      LOCAL_WHISPER_BASE_URL
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {WHISPER_URL_PRESETS.map((preset) => (
+                        <button
+                          key={preset.url}
+                          type="button"
+                          disabled={!canEdit}
+                          onClick={() => {
+                            if (clearLocalWhisper) setClearLocalWhisper(false);
+                            setLocalWhisperBaseUrl(preset.url);
+                          }}
+                          className="px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10px] text-cyan-300 transition cursor-pointer disabled:opacity-50"
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <input
+                    type="text"
+                    value={clearLocalWhisper ? '' : localWhisperBaseUrl}
+                    onChange={(e) => {
+                      if (clearLocalWhisper) setClearLocalWhisper(false);
+                      setLocalWhisperBaseUrl(e.target.value);
+                    }}
+                    disabled={!canEdit}
+                    placeholder="http://127.0.0.1:8000/v1 (leave empty if unused)"
+                    className="w-full bg-zinc-900 border border-zinc-700 focus:border-cyan-500/60 rounded-lg px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none disabled:opacity-50 font-mono"
+                  />
+                </div>
+
+                {/* Beginner-Friendly Whisper Model Preset Dropdown */}
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] font-mono text-zinc-400">
+                    Offline Whisper Model Preset (<span className="text-cyan-300">LOCAL_WHISPER_MODEL</span>)
+                  </label>
+                  <select
+                    value={localWhisperModelSelect}
+                    onChange={(e) => {
+                      if (clearLocalWhisper) setClearLocalWhisper(false);
+                      setLocalWhisperModelSelect(e.target.value);
+                    }}
+                    disabled={!canEdit}
+                    className="w-full bg-zinc-900 border border-zinc-700 focus:border-cyan-500/60 rounded-lg px-3 py-2 text-xs text-zinc-100 outline-none disabled:opacity-50"
+                  >
+                    {WHISPER_MODEL_PRESETS.map((preset) => (
+                      <option key={preset.value} value={preset.value}>
+                        {preset.label}
+                      </option>
+                    ))}
+                    <option value="__custom__">Custom model name (type manually)...</option>
+                  </select>
+
+                  {localWhisperModelSelect === '__custom__' && (
+                    <input
+                      type="text"
+                      value={localWhisperCustomModel}
+                      onChange={(e) => {
+                        if (clearLocalWhisper) setClearLocalWhisper(false);
+                        setLocalWhisperCustomModel(e.target.value);
+                      }}
+                      disabled={!canEdit}
+                      placeholder="Enter exact Whisper model ID (e.g. kotoba-whisper-v2.0)"
+                      className="w-full bg-zinc-900 border border-zinc-700 focus:border-cyan-500/60 rounded-lg px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none disabled:opacity-50 font-mono"
+                    />
+                  )}
+                </div>
+              </div>
             </>
           )}
         </form>

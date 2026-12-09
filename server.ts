@@ -10153,7 +10153,7 @@ app.get('/api/search-open-lyrics', async (req, res) => {
   }
 });
 
-const ALLOWED_AI_PROVIDERS = new Set(['auto', 'gemini', 'groq', 'openrouter', 'openai', 'custom']);
+const ALLOWED_AI_PROVIDERS = new Set(['auto', 'gemini', 'groq', 'openrouter', 'openai', 'custom', 'whisper']);
 
 function resolveWritableEnvPath(): string {
   const candidates = resolvePortableEnvPaths();
@@ -10311,6 +10311,32 @@ app.post('/api/ai-config', (req, res) => {
       }
 
       resolveSecretUpdate('CUSTOM_AI_API_KEY', 'customApiKey', 'clearCustomApiKey');
+    }
+
+    if (body.clearLocalWhisper === true) {
+      updates.LOCAL_WHISPER_BASE_URL = '';
+      updates.LOCAL_WHISPER_MODEL = '';
+    } else {
+      if (typeof body.localWhisperBaseUrl === 'string') {
+        const rawWhisperUrl = sanitizeEnvValue(body.localWhisperBaseUrl);
+        if (rawWhisperUrl) {
+          const validatedWhisperUrl = validateSafeAiBaseUrl(rawWhisperUrl);
+          if (!validatedWhisperUrl) {
+            return res.status(400).json({
+              success: false,
+              error:
+                'Invalid or unsafe Offline Whisper URL. Use a public https:// URL or http://127.0.0.1 / http://localhost.',
+            });
+          }
+          updates.LOCAL_WHISPER_BASE_URL = validatedWhisperUrl;
+        } else {
+          updates.LOCAL_WHISPER_BASE_URL = '';
+        }
+      }
+
+      if (typeof body.localWhisperModel === 'string') {
+        updates.LOCAL_WHISPER_MODEL = sanitizeEnvValue(body.localWhisperModel) || 'Systran/faster-whisper-small';
+      }
     }
 
     const envFilePath = resolveWritableEnvPath();
