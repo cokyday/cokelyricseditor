@@ -7,8 +7,9 @@ directories:
   output: dist-desktop
 files:
   - electron/main.cjs
+  - electron/preload.cjs
   - electron/icon.png
-  - dist-electron/**/*
+  - dist-electron/server.mjs
   - package.json
   - "!src/**"
   - "!api/**"
@@ -18,8 +19,31 @@ files:
   - "!vercel.json"
   - "!dist/**"
   - "!dist-desktop/**"
-asarUnpack:
-  - node_modules/kuromoji/dict/**
+  - "!node_modules/.bin/**"
+  - "!node_modules/.cache/**"
+  - "!node_modules/.vite/**"
+  - "!node_modules/vite/**"
+  - "!node_modules/@vitejs/**"
+  - "!node_modules/@tailwindcss/**"
+  - "!node_modules/tailwindcss/**"
+  - "!node_modules/lightningcss/**"
+  - "!node_modules/rollup/**"
+  - "!node_modules/@rollup/**"
+  - "!node_modules/esbuild/**"
+  - "!node_modules/@esbuild/**"
+  - "!node_modules/autoprefixer/**"
+  - "!node_modules/postcss/**"
+  - "!node_modules/typescript/**"
+  - "!node_modules/tsx/**"
+  - "!node_modules/@types/**"
+  - "!node_modules/react/**"
+  - "!node_modules/react-dom/**"
+  - "!node_modules/lucide-react/**"
+  - "!node_modules/motion/**"
+  - "!node_modules/framer-motion/**"
+  - "!node_modules/compression/**"
+  - "!node_modules/ffmpeg-static/**"
+  - "!node_modules/kuromoji/dict/**"
 extraResources:
   - from: dist
     to: dist

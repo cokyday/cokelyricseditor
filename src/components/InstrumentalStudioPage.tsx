@@ -28,6 +28,7 @@ import {
   mapMainToInstrumentalTime,
   normalizeSceneMarkers,
 } from '../utils/instrumentalSync';
+import { getLocalFilePath } from '../utils/desktopFilePath';
 
 interface SearchCandidate {
   videoId: string;
@@ -43,6 +44,7 @@ export interface InstrumentalPatch {
   instrumentalYoutubeVideoId?: string;
   instrumentalYoutubeUrl?: string;
   instrumentalAudioFileName?: string;
+  instrumentalAudioFilePath?: string;
   instrumentalOffsetSec?: number;
   instrumentalTrimStartSec?: number;
   instrumentalTrimEndSec?: number;
@@ -56,6 +58,7 @@ interface InstrumentalStudioPageProps {
   onSelectInstrumentalAudioFile: (file: File | null, url: string | null) => void;
   onClearInstrumentalAudio: () => void;
   onUpdateInstrumental: (patch: InstrumentalPatch) => void;
+  onInstrumentalMediaFailed?: (detail: { kind: 'audio' | 'youtube'; errorCode?: number }) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -245,6 +248,7 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
   onSelectInstrumentalAudioFile,
   onClearInstrumentalAudio,
   onUpdateInstrumental,
+  onInstrumentalMediaFailed,
   onNotify,
 }) => {
   const song = project.song;
@@ -256,6 +260,7 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
   const instVideoId = isInstLocalAudio ? '' : song.instrumentalYoutubeVideoId || '';
   const hasInstTrack = Boolean(instrumentalAudioUrl || instVideoId);
   const instAudioFileName = song.instrumentalAudioFileName || '';
+  const instAudioFilePath = song.instrumentalAudioFilePath || '';
   const instUrl =
     song.instrumentalYoutubeUrl ||
     (instVideoId ? `https://www.youtube.com/watch?v=${instVideoId}` : '');
@@ -959,6 +964,10 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
           partial.instrumentalAudioFileName !== undefined
             ? partial.instrumentalAudioFileName
             : instAudioFileName || undefined,
+        instrumentalAudioFilePath:
+          partial.instrumentalAudioFilePath !== undefined
+            ? partial.instrumentalAudioFilePath
+            : instAudioFilePath || undefined,
         instrumentalOffsetSec:
           partial.instrumentalOffsetSec !== undefined
             ? Number(partial.instrumentalOffsetSec.toFixed(2))
@@ -977,7 +986,17 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
             : sceneMarkers,
       });
     },
-    [instVideoId, instUrl, instAudioFileName, offsetSec, trimStartSec, trimEndSec, sceneMarkers, onUpdateInstrumental]
+    [
+      instVideoId,
+      instUrl,
+      instAudioFileName,
+      instAudioFilePath,
+      offsetSec,
+      trimStartSec,
+      trimEndSec,
+      sceneMarkers,
+      onUpdateInstrumental,
+    ]
   );
 
   const handleSelectCandidate = (cand: SearchCandidate) => {
@@ -990,6 +1009,7 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
       instrumentalYoutubeVideoId: cand.videoId,
       instrumentalYoutubeUrl: cand.url,
       instrumentalAudioFileName: '',
+      instrumentalAudioFilePath: '',
       instrumentalOffsetSec: cand.suggestedOffsetSec || 0,
       instrumentalTrimStartSec: 0,
       instrumentalTrimEndSec: cand.durationSec > 0 ? cand.durationSec : undefined,
@@ -1043,6 +1063,7 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
       instrumentalYoutubeVideoId: resolvedVid,
       instrumentalYoutubeUrl: trimmed || `https://www.youtube.com/watch?v=${resolvedVid}`,
       instrumentalAudioFileName: '',
+      instrumentalAudioFilePath: '',
       instrumentalOffsetSec: estOffset,
       instrumentalTrimStartSec: 0,
       instrumentalTrimEndSec: nextDur > 0 ? nextDur : undefined,
@@ -1050,9 +1071,9 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
   };
 
   const handleInstAudioFileSelected = (file: File) => {
-    const MAX_BYTES = 35 * 1024 * 1024;
+    const MAX_BYTES = 100 * 1024 * 1024;
     if (file.size > MAX_BYTES) {
-      onNotify(`File size (${(file.size / (1024 * 1024)).toFixed(1)} MB) exceeds 35 MB limit.`);
+      onNotify(`File size (${(file.size / (1024 * 1024)).toFixed(1)} MB) exceeds 100 MB limit.`);
       return;
     }
     setIsPlaying(false);
@@ -1063,11 +1084,13 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
     setResolvedTitle(file.name);
     setInstDurationSec(0);
     const objUrl = URL.createObjectURL(file);
+    const localInstPath = getLocalFilePath(file);
     onSelectInstrumentalAudioFile(file, objUrl);
     applyPatch({
       instrumentalYoutubeVideoId: '',
       instrumentalYoutubeUrl: '',
       instrumentalAudioFileName: file.name,
+      instrumentalAudioFilePath: localInstPath || '',
       instrumentalOffsetSec: 0,
       instrumentalTrimStartSec: 0,
       instrumentalTrimEndSec: undefined,
@@ -1473,6 +1496,10 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
             }
             syncInstrumentalPlayer(mainTimeRef.current, isPlayingRef.current, true);
           }}
+          onError={() => {
+            setIsPlaying(false);
+            onInstrumentalMediaFailed?.({ kind: 'audio' });
+          }}
           onEnded={() => {
             if (localInstAudioRef.current) localInstAudioRef.current.pause();
           }}
@@ -1530,6 +1557,7 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
                   instrumentalYoutubeVideoId: undefined,
                   instrumentalYoutubeUrl: undefined,
                   instrumentalAudioFileName: undefined,
+                  instrumentalAudioFilePath: undefined,
                   instrumentalOffsetSec: 0,
                   instrumentalTrimStartSec: 0,
                   instrumentalTrimEndSec: undefined,
@@ -1643,7 +1671,7 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
                 onChange={(e) => {
                   if (isInstLocalAudio) {
                     onClearInstrumentalAudio();
-                    onUpdateInstrumental({ instrumentalAudioFileName: '' });
+                    onUpdateInstrumental({ instrumentalAudioFileName: '', instrumentalAudioFilePath: '' });
                   }
                   void handleResolvePastedUrl(e.target.value);
                 }}
@@ -1681,6 +1709,7 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
                       instrumentalYoutubeVideoId: undefined,
                       instrumentalYoutubeUrl: undefined,
                       instrumentalAudioFileName: undefined,
+                      instrumentalAudioFilePath: undefined,
                     });
                   }}
                   className="p-1 text-zinc-500 hover:text-zinc-200 rounded-md hover:bg-zinc-800/80 transition cursor-pointer shrink-0"
@@ -1729,8 +1758,19 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
                   ? `Local Audio: ${instAudioFileName || resolvedTitle || 'Loaded'}`
                   : instVideoId
                     ? resolvedTitle || `Active YouTube ID: ${instVideoId}`
-                    : 'No instrumental link or audio file attached yet'}
+                    : instAudioFileName
+                      ? `Missing saved instrumental file: ${instAudioFileName}`
+                      : 'No instrumental link or audio file attached yet'}
               </span>
+              {instAudioFileName && !isInstLocalAudio && !instVideoId && (
+                <button
+                  type="button"
+                  onClick={() => instUploadInputRef.current?.click()}
+                  className="text-amber-300 hover:text-amber-200 font-semibold underline cursor-pointer"
+                >
+                  Locate &quot;{instAudioFileName}&quot;
+                </button>
+              )}
               {instEmbedError !== null && !isInstLocalAudio && (
                 <span className="text-red-400 font-semibold">
                   Embed blocked (Err {instEmbedError}) — try another link or Upload Audio
@@ -1854,7 +1894,10 @@ export const InstrumentalStudioPage: React.FC<InstrumentalStudioPageProps> = ({
                         isPlayingRef.current
                       );
                     }}
-                    onError={(code) => setInstEmbedError(code)}
+                    onError={(code) => {
+                      setInstEmbedError(code);
+                      onInstrumentalMediaFailed?.({ kind: 'youtube', errorCode: code });
+                    }}
                     className={`w-full h-full ${
                       monitorMode === 'main' ? 'border-zinc-800 opacity-55' : 'border-emerald-500/40'
                     }`}

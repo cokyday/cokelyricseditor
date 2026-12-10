@@ -1,14 +1,40 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { Suspense, useState, useRef, useEffect, useCallback } from 'react';
 import { KaraokeProject, KaraokeLine } from './types/karaoke';
-import { TimelineEditor } from './components/TimelineEditor';
-import { TranscribeModal } from './components/TranscribeModal';
 import { ManualTranscriberPage, ManualTranscriberPageHandle } from './components/ManualTranscriberPage';
 import { YouTubeMiniPlayer, YouTubeMiniPlayerHandle } from './components/YouTubeMiniPlayer';
-import { InstrumentalStudioPage, InstrumentalPatch } from './components/InstrumentalStudioPage';
-import { JsonExportModal } from './components/JsonExportModal';
-import { AiConfigModal } from './components/AiConfigModal';
-import { KonamiEasterEgg } from './components/KonamiEasterEgg';
+import type { InstrumentalPatch } from './components/InstrumentalStudioPage';
+import type {
+  MissingAudioPromptInfo,
+  SelectedMediaUrlPayload,
+} from './components/MissingAudioModal';
+
+const TimelineEditor = React.lazy(() =>
+  import('./components/TimelineEditor').then((m) => ({ default: m.TimelineEditor }))
+);
+const TranscribeModal = React.lazy(() =>
+  import('./components/TranscribeModal').then((m) => ({ default: m.TranscribeModal }))
+);
+const InstrumentalStudioPage = React.lazy(() =>
+  import('./components/InstrumentalStudioPage').then((m) => ({ default: m.InstrumentalStudioPage }))
+);
+const JsonExportModal = React.lazy(() =>
+  import('./components/JsonExportModal').then((m) => ({ default: m.JsonExportModal }))
+);
+const AiConfigModal = React.lazy(() =>
+  import('./components/AiConfigModal').then((m) => ({ default: m.AiConfigModal }))
+);
+const MissingAudioModal = React.lazy(() =>
+  import('./components/MissingAudioModal').then((m) => ({ default: m.MissingAudioModal }))
+);
+const KonamiEasterEgg = React.lazy(() =>
+  import('./components/KonamiEasterEgg').then((m) => ({ default: m.KonamiEasterEgg }))
+);
 import { generateSyntheticPeaks, getAudioDurationAndPeaks, formatSeconds, recalculateAndCalibrateTimings } from './utils/audioHelpers';
+import {
+  extractFileNameFromUrl,
+  getLocalFilePath,
+  tryAutoLoadSavedLocalAudio,
+} from './utils/desktopFilePath';
 import { mapMainToInstrumentalTime, normalizeSceneMarkers } from './utils/instrumentalSync';
 import { ensureCompleteLyricReadings } from './utils/offlineJapaneseTranslator';
 import {
@@ -111,6 +137,10 @@ export default function App() {
   const [isTranscribeOpen, setIsTranscribeOpen] = useState<boolean>(false);
   const [isJsonModalOpen, setIsJsonModalOpen] = useState<boolean>(false);
   const [isAiConfigOpen, setIsAiConfigOpen] = useState<boolean>(false);
+  const [missingAudioQueue, setMissingAudioQueue] = useState<MissingAudioPromptInfo[]>([]);
+  const missingAudioPrompt = missingAudioQueue[0] || null;
+  const recentlyLoadedMediaWatchRef = useRef<{ info: MissingAudioPromptInfo; expiresAt: number } | null>(null);
+  const recentlyLoadedInstWatchRef = useRef<{ info: MissingAudioPromptInfo; expiresAt: number } | null>(null);
   const [isInstrumentalMode, setIsInstrumentalMode] = useState<boolean>(false);
   const [instVolume, setInstVolume] = useState<number>(100);
   const [instEmbedError, setInstEmbedError] = useState<number | null>(null);
@@ -124,10 +154,32 @@ export default function App() {
   const audioUploadInputRef = useRef<HTMLInputElement>(null);
   const appProjectFileInputRef = useRef<HTMLInputElement>(null);
 
-  const showNotification = (msg: string) => {
+  const showNotification = useCallback((msg: string) => {
     setNotification(msg);
     setTimeout(() => setNotification(null), 4000);
-  };
+  }, []);
+
+  const enqueueMissingAudioPrompt = useCallback((info: MissingAudioPromptInfo) => {
+    const normalizedRole: 'main' | 'instrumental' =
+      info.targetRole === 'instrumental' ? 'instrumental' : 'main';
+    setMissingAudioQueue((prev) => {
+      if (prev.some((item) => (item.targetRole || 'main') === normalizedRole)) {
+        return prev;
+      }
+      const next: MissingAudioPromptInfo[] = [...prev, { ...info, targetRole: normalizedRole }];
+      return next.sort((a, b) =>
+        (a.targetRole || 'main') === (b.targetRole || 'main')
+          ? 0
+          : (a.targetRole || 'main') === 'main'
+            ? -1
+            : 1
+      );
+    });
+  }, []);
+
+  const dismissCurrentMissingAudioPrompt = useCallback(() => {
+    setMissingAudioQueue((prev) => prev.slice(1));
+  }, []);
 
   // Sync audio / video duration & YouTube / Instrumental mode
   const songDuration = project.song?.duration || 0;
@@ -559,6 +611,7 @@ export default function App() {
             ...prev.song,
             duration: duration > 0 ? duration : prev.song.duration,
             audioFileName: file.name,
+            audioFilePath: getLocalFilePath(file) || prev.song.audioFilePath || '',
             youtubeVideoId: '',
             youtubeUrl: '',
             spotifyTrackId: '',
@@ -567,6 +620,7 @@ export default function App() {
             instrumentalYoutubeVideoId: '',
             instrumentalYoutubeUrl: '',
             instrumentalAudioFileName: '',
+            instrumentalAudioFilePath: '',
             instrumentalOffsetSec: 0,
             instrumentalTrimStartSec: 0,
             instrumentalTrimEndSec: undefined,
@@ -768,6 +822,9 @@ export default function App() {
   const handleFullResetApp = (options?: { keepTranscribeModalOpen?: boolean }) => {
     const keepTranscribe = Boolean(options?.keepTranscribeModalOpen);
     clearAllCachesAndProcesses();
+    setMissingAudioQueue([]);
+    recentlyLoadedMediaWatchRef.current = null;
+    recentlyLoadedInstWatchRef.current = null;
     pendingTesterSyncRef.current = false;
     const resetProject: KaraokeProject = {
       ...initialEmptyProject,
@@ -859,6 +916,95 @@ export default function App() {
     );
   };
 
+  const checkLoadedProjectInstrumental = useCallback(
+    (params: {
+      projectFileName: string;
+      songId?: string;
+      songTitle?: string;
+      artist?: string;
+      expectedFileName?: string;
+      expectedLocation?: string;
+      instrumentalYoutubeVideoId?: string;
+      instrumentalYoutubeUrl?: string;
+    }) => {
+      const {
+        projectFileName,
+        songId,
+        songTitle,
+        artist,
+        expectedFileName = '',
+        expectedLocation = '',
+        instrumentalYoutubeVideoId = '',
+        instrumentalYoutubeUrl = '',
+      } = params;
+
+      if (instrumentalAudioUrlRef.current) return;
+
+      if (instrumentalYoutubeVideoId) {
+        recentlyLoadedInstWatchRef.current = {
+          info: {
+            targetRole: 'instrumental',
+            projectFileName,
+            songTitle,
+            artist,
+            expectedFileName,
+            expectedLocation:
+              instrumentalYoutubeUrl || `https://www.youtube.com/watch?v=${instrumentalYoutubeVideoId}`,
+            reason: 'media-load-failed',
+          },
+          expiresAt: Date.now() + 25000,
+        };
+        return;
+      }
+
+      if (!expectedFileName && !expectedLocation) {
+        return;
+      }
+
+      const instMissingInfo: MissingAudioPromptInfo = {
+        targetRole: 'instrumental',
+        projectFileName,
+        songTitle,
+        artist,
+        expectedFileName,
+        expectedLocation,
+        reason: 'missing-local-file',
+      };
+
+      if (expectedLocation) {
+        void tryAutoLoadSavedLocalAudio(expectedLocation, expectedFileName).then((resolved) => {
+          if (!resolved) {
+            enqueueMissingAudioPrompt(instMissingInfo);
+            return;
+          }
+          recentlyLoadedInstWatchRef.current = null;
+          setInstEmbedError(null);
+          setInstrumentalAudioFile(resolved.file);
+          setInstrumentalAudioUrl(resolved.objectUrl);
+          setIsInstrumentalMode(true);
+          const patchSong = (song: KaraokeProject['song']) => ({
+            ...song,
+            instrumentalAudioFileName: resolved.file.name,
+            instrumentalAudioFilePath: resolved.resolvedPath,
+            instrumentalYoutubeVideoId: '',
+            instrumentalYoutubeUrl: '',
+          });
+          setProject((prev) =>
+            !songId || prev.song?.id === songId ? { ...prev, song: patchSong(prev.song) } : prev
+          );
+          setEditorProject((prev) =>
+            !songId || prev.song?.id === songId ? { ...prev, song: patchSong(prev.song) } : prev
+          );
+          setTesterEditNonce((n) => n + 1);
+          showNotification(`Instrumental audio "${resolved.file.name}" loaded from saved location!`);
+        });
+      } else {
+        enqueueMissingAudioPrompt(instMissingInfo);
+      }
+    },
+    [enqueueMissingAudioPrompt, showNotification]
+  );
+
   const handleUploadProjectFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -904,9 +1050,32 @@ export default function App() {
 
         let loadedProject: KaraokeProject | null = null;
         let loadedNotice = '';
+        let rawAudioLocationFromFile = '';
+        let savedAudioFileNameFromFile = '';
+        let savedAudioFilePathFromFile = '';
+        let savedInstFileNameFromFile = '';
+        let savedInstFilePathFromFile = '';
 
         if (result.kind === 'native-project' && result.nativeProject) {
           const parsed = result.nativeProject;
+          savedAudioFilePathFromFile =
+            (typeof parsed.song?.audioFilePath === 'string' ? parsed.song.audioFilePath : '') ||
+            (typeof parsed.audioFilePath === 'string' ? parsed.audioFilePath : '');
+          savedInstFileNameFromFile =
+            (typeof parsed.song?.instrumentalAudioFileName === 'string'
+              ? parsed.song.instrumentalAudioFileName
+              : '') ||
+            (typeof parsed.instrumentalAudioFileName === 'string'
+              ? parsed.instrumentalAudioFileName
+              : '');
+          savedInstFilePathFromFile =
+            (typeof parsed.song?.instrumentalAudioFilePath === 'string'
+              ? parsed.song.instrumentalAudioFilePath
+              : '') ||
+            (typeof parsed.instrumentalAudioFilePath === 'string'
+              ? parsed.instrumentalAudioFilePath
+              : '');
+
           if (parsed.song?.lines && Array.isArray(parsed.song.lines)) {
             const songDuration =
               hasExistingOfflineAudio && editorMedia?.audioDuration && editorMedia.audioDuration > 0
@@ -914,6 +1083,8 @@ export default function App() {
                 : parsed.song?.duration;
             const calibratedLines = recalculateAndCalibrateTimings(parsed.song.lines, songDuration);
             const fullyEnriched = ensureCompleteLyricReadings(calibratedLines);
+            rawAudioLocationFromFile = typeof parsed.song.audioUrl === 'string' ? parsed.song.audioUrl : '';
+            savedAudioFileNameFromFile = parsed.song.audioFileName || '';
             const cleanAudioUrl = hasExistingOfflineAudio
               ? existingAudioUrl
               : typeof parsed.song.audioUrl === 'string' && parsed.song.audioUrl.startsWith('blob:')
@@ -927,6 +1098,11 @@ export default function App() {
                 audioFileName: hasExistingOfflineAudio
                   ? existingAudioFile?.name || parsed.song.audioFileName || ''
                   : parsed.song.audioFileName || '',
+                audioFilePath: hasExistingOfflineAudio
+                  ? getLocalFilePath(existingAudioFile) || savedAudioFilePathFromFile || ''
+                  : savedAudioFilePathFromFile,
+                instrumentalAudioFileName: savedInstFileNameFromFile || parsed.song.instrumentalAudioFileName || '',
+                instrumentalAudioFilePath: savedInstFilePathFromFile,
                 youtubeVideoId: hasExistingOfflineAudio
                   ? ''
                   : hasExistingLinkSource
@@ -965,7 +1141,7 @@ export default function App() {
               ? `Project "${file.name}" loaded (${fullyEnriched.length} lines) — kept active offline song & ignored JSON YouTube link!`
               : hasExistingLinkSource
                 ? `Project "${file.name}" loaded (${fullyEnriched.length} lines) — kept active link source & ignored JSON YouTube link!`
-                : `Project "${file.name}" loaded (${fullyEnriched.length} lines)${!cleanAudioUrl && !parsed.song?.youtubeVideoId ? ' — upload audio via Transcribe Song to sync playback!' : ''}`;
+                : `Project "${file.name}" loaded (${fullyEnriched.length} lines)`;
           } else if (parsed.lyricLines && Array.isArray(parsed.lyricLines)) {
             const rawLines: KaraokeLine[] = parsed.lyricLines.map((l: any, idx: number) => ({
               id: l.id || `line-${idx}-${Date.now()}`,
@@ -998,6 +1174,8 @@ export default function App() {
             const calibrated = recalculateAndCalibrateTimings(rawLines, duration);
             const fullyEnriched = ensureCompleteLyricReadings(calibrated);
             const rawSongAudio = parsed.song?.audioUrl || parsed.audioUrl || '';
+            rawAudioLocationFromFile = typeof rawSongAudio === 'string' ? rawSongAudio : '';
+            savedAudioFileNameFromFile = parsed.song?.audioFileName || parsed.audioFileName || '';
             const cleanAudioUrl = hasExistingOfflineAudio
               ? existingAudioUrl
               : typeof rawSongAudio === 'string' && rawSongAudio.startsWith('blob:')
@@ -1012,7 +1190,10 @@ export default function App() {
                 audioUrl: cleanAudioUrl,
                 audioFileName: hasExistingOfflineAudio
                   ? existingAudioFile?.name || parsed.song?.audioFileName || parsed.audioFileName || ''
-                  : parsed.song?.audioFileName || parsed.audioFileName || file.name,
+                  : savedAudioFileNameFromFile,
+                audioFilePath: hasExistingOfflineAudio
+                  ? getLocalFilePath(existingAudioFile) || savedAudioFilePathFromFile || ''
+                  : savedAudioFilePathFromFile,
                 duration,
                 lyricFormat: parsed.lyricFormat || 'romaji',
                 youtubeVideoId: hasExistingOfflineAudio
@@ -1044,8 +1225,8 @@ export default function App() {
                   parsed.song?.instrumentalYoutubeVideoId || parsed.instrumentalYoutubeVideoId || '',
                 instrumentalYoutubeUrl:
                   parsed.song?.instrumentalYoutubeUrl || parsed.instrumentalYoutubeUrl || '',
-                instrumentalAudioFileName:
-                  parsed.song?.instrumentalAudioFileName || parsed.instrumentalAudioFileName || '',
+                instrumentalAudioFileName: savedInstFileNameFromFile,
+                instrumentalAudioFilePath: savedInstFilePathFromFile,
                 instrumentalOffsetSec:
                   typeof parsed.song?.instrumentalOffsetSec === 'number'
                     ? parsed.song.instrumentalOffsetSec
@@ -1096,6 +1277,7 @@ export default function App() {
                 ? {
                     audioUrl: existingAudioUrl,
                     audioFileName: existingAudioFile?.name || importedProject.song.audioFileName,
+                    audioFilePath: getLocalFilePath(existingAudioFile) || '',
                     duration: editorMedia?.audioDuration || importedProject.song.duration,
                     youtubeVideoId: '',
                     youtubeUrl: '',
@@ -1111,7 +1293,9 @@ export default function App() {
                       spotifyUrl: existingSpUrl,
                       spotifyCoverUrl: existingSpCover,
                     }
-                  : {}),
+                  : {
+                      audioFileName: '',
+                    }),
               lines: fullyEnriched,
             },
           };
@@ -1120,6 +1304,9 @@ export default function App() {
 
         if (loadedProject) {
           clearAllCachesAndProcesses(hasExistingOfflineAudio);
+          setMissingAudioQueue([]);
+          recentlyLoadedMediaWatchRef.current = null;
+          recentlyLoadedInstWatchRef.current = null;
           if (hasExistingOfflineAudio) {
             setAudioFile(existingAudioFile);
             setAudioUrl(existingAudioUrl || null);
@@ -1144,6 +1331,114 @@ export default function App() {
           }, 50);
           showNotification(loadedNotice);
 
+          const hasLoadedAudioSource = Boolean(
+            hasExistingOfflineAudio ||
+              hasExistingLinkSource ||
+              loadedProject.song.audioUrl ||
+              loadedProject.song.youtubeVideoId ||
+              loadedProject.song.spotifyTrackId
+          );
+
+          if (!hasLoadedAudioSource) {
+            const missingInfo: MissingAudioPromptInfo = {
+              targetRole: 'main',
+              projectFileName: file.name,
+              songTitle: loadedProject.song.title,
+              artist: loadedProject.song.artist,
+              expectedFileName:
+                result.kind === 'third-party-transcript'
+                  ? ''
+                  : savedAudioFileNameFromFile || loadedProject.song.audioFileName || '',
+              expectedLocation:
+                savedAudioFilePathFromFile ||
+                (rawAudioLocationFromFile && !rawAudioLocationFromFile.startsWith('blob:')
+                  ? rawAudioLocationFromFile
+                  : rawAudioLocationFromFile || ''),
+              reason:
+                result.kind === 'third-party-transcript'
+                  ? 'transcript-no-audio'
+                  : 'missing-local-file',
+            };
+
+            const targetSongId = loadedProject.song.id;
+            if (savedAudioFilePathFromFile) {
+              void tryAutoLoadSavedLocalAudio(
+                savedAudioFilePathFromFile,
+                savedAudioFileNameFromFile || loadedProject.song.audioFileName
+              ).then(async (resolved) => {
+                if (!resolved) {
+                  enqueueMissingAudioPrompt(missingInfo);
+                  return;
+                }
+                try {
+                  const { duration, peaks: newPeaks } = await getAudioDurationAndPeaks(resolved.file);
+                  setAudioFile(resolved.file);
+                  setAudioUrl(resolved.objectUrl);
+                  setPeaks(newPeaks);
+                  const patchSong = (song: KaraokeProject['song']) => ({
+                    ...song,
+                    audioUrl: resolved.objectUrl,
+                    audioFileName: resolved.file.name,
+                    audioFilePath: resolved.resolvedPath,
+                    duration: duration > 0 ? duration : song.duration,
+                  });
+                  setProject((prev) =>
+                    prev.song?.id === targetSongId ? { ...prev, song: patchSong(prev.song) } : prev
+                  );
+                  setEditorProject((prev) =>
+                    prev.song?.id === targetSongId ? { ...prev, song: patchSong(prev.song) } : prev
+                  );
+                  manualEditorRef.current?.attachMainMediaSource({
+                    audioFile: resolved.file,
+                    audioUrl: resolved.objectUrl,
+                    audioFileName: resolved.file.name,
+                    audioFilePath: resolved.resolvedPath,
+                    duration: duration > 0 ? duration : undefined,
+                  });
+                  showNotification(`Audio "${resolved.file.name}" loaded from saved location!`);
+                } catch {
+                  enqueueMissingAudioPrompt(missingInfo);
+                }
+              });
+            } else {
+              enqueueMissingAudioPrompt(missingInfo);
+            }
+          } else if (!hasExistingOfflineAudio && !hasExistingLinkSource) {
+            recentlyLoadedMediaWatchRef.current = {
+              info: {
+                targetRole: 'main',
+                projectFileName: file.name,
+                songTitle: loadedProject.song.title,
+                artist: loadedProject.song.artist,
+                expectedFileName:
+                  savedAudioFileNameFromFile || loadedProject.song.audioFileName || '',
+                expectedLocation:
+                  loadedProject.song.youtubeUrl ||
+                  loadedProject.song.spotifyUrl ||
+                  loadedProject.song.audioUrl ||
+                  savedAudioFilePathFromFile ||
+                  '',
+                reason: 'media-load-failed',
+              },
+              expiresAt: Date.now() + 25000,
+            };
+          }
+
+          if (result.kind === 'native-project') {
+            checkLoadedProjectInstrumental({
+              projectFileName: file.name,
+              songId: loadedProject.song.id,
+              songTitle: loadedProject.song.title,
+              artist: loadedProject.song.artist,
+              expectedFileName:
+                savedInstFileNameFromFile || loadedProject.song.instrumentalAudioFileName || '',
+              expectedLocation:
+                savedInstFilePathFromFile || loadedProject.song.instrumentalAudioFilePath || '',
+              instrumentalYoutubeVideoId: loadedProject.song.instrumentalYoutubeVideoId || '',
+              instrumentalYoutubeUrl: loadedProject.song.instrumentalYoutubeUrl || '',
+            });
+          }
+
           if (result.kind === 'third-party-transcript') {
             const targetSongId = loadedProject.song.id;
             const targetProjectSnap = loadedProject;
@@ -1165,18 +1460,19 @@ export default function App() {
               const colored = applyWikiResultToKaraokeLines(targetProjectSnap.song.lines, wikiMatch);
               if (colored.coloredLineCount === 0) return;
 
-              const enrichedProject: KaraokeProject = {
-                ...targetProjectSnap,
+              const applyWikiToPrev = (prev: KaraokeProject): KaraokeProject => ({
+                ...prev,
+                exportedAt: new Date().toISOString(),
                 song: {
-                  ...targetProjectSnap.song,
-                  title: result.title || targetProjectSnap.song.title || wikiMatch.title,
-                  artist: result.artist || targetProjectSnap.song.artist || wikiMatch.artist,
+                  ...prev.song,
+                  title: result.title || prev.song.title || wikiMatch.title,
+                  artist: result.artist || prev.song.artist || wikiMatch.artist,
                   lines: colored.lines,
                 },
-              };
-              setProject((prev) => (prev.song?.id === targetSongId ? enrichedProject : prev));
-              setEditorProject((prev) => (prev.song?.id === targetSongId ? enrichedProject : prev));
-              setEditorSessionKey((prev) => prev + 1);
+              });
+              setProject((prev) => (prev.song?.id === targetSongId ? applyWikiToPrev(prev) : prev));
+              setEditorProject((prev) => (prev.song?.id === targetSongId ? applyWikiToPrev(prev) : prev));
+              setTesterEditNonce((n) => n + 1);
               showNotification(
                 `Wiki Fandom member colors auto-applied to ${colored.coloredLineCount} lines (${wikiMatch.title || file.name})!`
               );
@@ -1195,6 +1491,294 @@ export default function App() {
       }
     };
     reader.readAsText(file);
+  };
+
+  const handleLoadedMediaError = useCallback(
+    (detail: { kind: 'audio' | 'youtube'; errorCode?: number; role?: 'main' | 'instrumental' }) => {
+      const role = detail.role === 'instrumental' ? 'instrumental' : 'main';
+      if (role === 'instrumental') {
+        const instWatch = recentlyLoadedInstWatchRef.current;
+        const activeInstFallback: MissingAudioPromptInfo | null =
+          instWatch && Date.now() <= instWatch.expiresAt
+            ? instWatch.info
+            : project.song?.instrumentalAudioFileName ||
+                project.song?.instrumentalAudioFilePath ||
+                project.song?.instrumentalYoutubeVideoId
+              ? {
+                  targetRole: 'instrumental',
+                  songTitle: project.song.title,
+                  artist: project.song.artist,
+                  expectedFileName: project.song.instrumentalAudioFileName || '',
+                  expectedLocation:
+                    project.song.instrumentalAudioFilePath ||
+                    project.song.instrumentalYoutubeUrl ||
+                    (project.song.instrumentalYoutubeVideoId
+                      ? `https://www.youtube.com/watch?v=${project.song.instrumentalYoutubeVideoId}`
+                      : ''),
+                  reason: 'media-load-failed',
+                }
+              : null;
+        if (!activeInstFallback) return;
+        recentlyLoadedInstWatchRef.current = null;
+        const errorDetail =
+          detail.kind === 'youtube'
+            ? detail.errorCode === 101 || detail.errorCode === 150
+              ? `The saved instrumental YouTube video blocks embedding (Error ${detail.errorCode}). Choose a local instrumental file or enter another URL.`
+              : `The saved instrumental YouTube video failed to load (Error ${detail.errorCode || 'unavailable'}). Choose a local instrumental file or enter another URL.`
+            : 'The saved instrumental audio failed to load or cannot be played. Choose a local instrumental file or enter a working URL.';
+        enqueueMissingAudioPrompt({
+          ...activeInstFallback,
+          targetRole: 'instrumental',
+          reason: 'media-load-failed',
+          errorDetail,
+        });
+        return;
+      }
+
+      const watch = recentlyLoadedMediaWatchRef.current;
+      if (!watch || Date.now() > watch.expiresAt) return;
+      recentlyLoadedMediaWatchRef.current = null;
+      const errorDetail =
+        detail.kind === 'youtube'
+          ? detail.errorCode === 101 || detail.errorCode === 150
+            ? `The saved YouTube video blocks embedding (Error ${detail.errorCode}). Choose a local audio file or enter another URL.`
+            : `The saved YouTube video failed to load (Error ${detail.errorCode || 'unavailable'}). Choose a local audio file or enter another URL.`
+          : 'The saved audio URL failed to load or cannot be streamed. Choose a local song file or enter a working URL.';
+      enqueueMissingAudioPrompt({
+        ...watch.info,
+        targetRole: 'main',
+        reason: 'media-load-failed',
+        errorDetail,
+      });
+    },
+    [enqueueMissingAudioPrompt, project.song]
+  );
+
+  const handleMissingAudioFileSelected = async (file: File) => {
+    const activeTargetRole = missingAudioPrompt?.targetRole === 'instrumental' ? 'instrumental' : 'main';
+
+    if (activeTargetRole === 'instrumental') {
+      ytInstPlayerRef.current?.pause();
+      instAudioRef.current?.pause();
+      if (instrumentalAudioUrl && instrumentalAudioUrl.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(instrumentalAudioUrl);
+        } catch {
+          // ignore
+        }
+      }
+      const nextUrl = URL.createObjectURL(file);
+      const localPath = getLocalFilePath(file);
+      recentlyLoadedInstWatchRef.current = null;
+      setInstEmbedError(null);
+      setInstrumentalAudioFile(file);
+      setInstrumentalAudioUrl(nextUrl);
+      setIsInstrumentalMode(true);
+
+      const patchSong = (song: KaraokeProject['song']): KaraokeProject['song'] => ({
+        ...song,
+        instrumentalAudioFileName: file.name,
+        instrumentalAudioFilePath: localPath || '',
+        instrumentalYoutubeVideoId: '',
+        instrumentalYoutubeUrl: '',
+      });
+
+      setProject((prev) => ({ ...prev, song: patchSong(prev.song) }));
+      setEditorProject((prev) => ({ ...prev, song: patchSong(prev.song) }));
+      setTesterEditNonce((n) => n + 1);
+      dismissCurrentMissingAudioPrompt();
+      showNotification(`Instrumental audio "${file.name}" attached to project!`);
+      return;
+    }
+
+    ytTesterPlayerRef.current?.pause();
+    ytInstPlayerRef.current?.pause();
+    instAudioRef.current?.pause();
+    if (audioUrl && audioUrl.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(audioUrl);
+      } catch {
+        // ignore
+      }
+    }
+
+    const nextUrl = URL.createObjectURL(file);
+    const localPath = getLocalFilePath(file);
+    recentlyLoadedMediaWatchRef.current = null;
+    setAudioFile(file);
+    setAudioUrl(nextUrl);
+
+    let extractedDuration = 0;
+    try {
+      const { duration, peaks: newPeaks } = await getAudioDurationAndPeaks(file);
+      extractedDuration = duration;
+      setPeaks(newPeaks);
+    } catch {
+      // Allow playback even if Web Audio peak extraction fails for unusual codecs
+    }
+
+    const patchSong = (song: KaraokeProject['song']): KaraokeProject['song'] => ({
+      ...song,
+      title: song.title || file.name.replace(/\.[^/.]+$/, ''),
+      audioUrl: nextUrl,
+      audioFileName: file.name,
+      audioFilePath: localPath || '',
+      duration: extractedDuration > 0 ? extractedDuration : song.duration,
+      youtubeVideoId: '',
+      youtubeUrl: '',
+      spotifyTrackId: '',
+      spotifyUrl: '',
+      spotifyCoverUrl: '',
+    });
+
+    setProject((prev) => ({ ...prev, song: patchSong(prev.song) }));
+    setEditorProject((prev) => ({ ...prev, song: patchSong(prev.song) }));
+    manualEditorRef.current?.attachMainMediaSource({
+      audioFile: file,
+      audioUrl: nextUrl,
+      audioFileName: file.name,
+      audioFilePath: localPath || '',
+      duration: extractedDuration > 0 ? extractedDuration : undefined,
+    });
+    dismissCurrentMissingAudioPrompt();
+    showNotification(`Audio "${file.name}" attached to project!`);
+  };
+
+  const handleMissingMediaUrlSelected = async (payload: SelectedMediaUrlPayload) => {
+    const activeTargetRole = missingAudioPrompt?.targetRole === 'instrumental' ? 'instrumental' : 'main';
+
+    if (activeTargetRole === 'instrumental') {
+      ytInstPlayerRef.current?.pause();
+      instAudioRef.current?.pause();
+      if (instrumentalAudioUrl && instrumentalAudioUrl.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(instrumentalAudioUrl);
+        } catch {
+          // ignore
+        }
+      }
+      recentlyLoadedInstWatchRef.current = null;
+      setInstEmbedError(null);
+      setInstrumentalAudioFile(null);
+
+      if (payload.kind === 'direct-audio') {
+        const derivedName = extractFileNameFromUrl(payload.url) || payload.url;
+        setInstrumentalAudioUrl(payload.url);
+        setIsInstrumentalMode(true);
+        const patchSong = (song: KaraokeProject['song']): KaraokeProject['song'] => ({
+          ...song,
+          instrumentalAudioFileName: derivedName,
+          instrumentalAudioFilePath: '',
+          instrumentalYoutubeVideoId: '',
+          instrumentalYoutubeUrl: '',
+        });
+        setProject((prev) => ({ ...prev, song: patchSong(prev.song) }));
+        setEditorProject((prev) => ({ ...prev, song: patchSong(prev.song) }));
+        setTesterEditNonce((n) => n + 1);
+        dismissCurrentMissingAudioPrompt();
+        showNotification(`Instrumental audio URL attached: ${derivedName}`);
+        return;
+      }
+
+      const nextInstAudioUrl = payload.audioPreviewUrl || '';
+      setInstrumentalAudioUrl(nextInstAudioUrl || null);
+      setIsInstrumentalMode(Boolean(payload.youtubeVideoId || nextInstAudioUrl));
+      const patchSong = (song: KaraokeProject['song']): KaraokeProject['song'] => ({
+        ...song,
+        instrumentalAudioFileName: nextInstAudioUrl ? payload.title || 'Instrumental Track' : '',
+        instrumentalAudioFilePath: '',
+        instrumentalYoutubeVideoId: payload.youtubeVideoId || '',
+        instrumentalYoutubeUrl: payload.youtubeUrl || payload.spotifyUrl || '',
+      });
+      setProject((prev) => ({ ...prev, song: patchSong(prev.song) }));
+      setEditorProject((prev) => ({ ...prev, song: patchSong(prev.song) }));
+      setTesterEditNonce((n) => n + 1);
+      dismissCurrentMissingAudioPrompt();
+      showNotification(
+        payload.kind === 'spotify'
+          ? `Instrumental Spotify track attached: ${payload.title || payload.spotifyTrackId}`
+          : `Instrumental YouTube video attached (${payload.youtubeVideoId})`
+      );
+      return;
+    }
+
+    ytTesterPlayerRef.current?.pause();
+    ytInstPlayerRef.current?.pause();
+    instAudioRef.current?.pause();
+    if (audioUrl && audioUrl.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(audioUrl);
+      } catch {
+        // ignore
+      }
+    }
+
+    recentlyLoadedMediaWatchRef.current = null;
+    setAudioFile(null);
+
+    if (payload.kind === 'direct-audio') {
+      const derivedName = extractFileNameFromUrl(payload.url) || payload.url;
+      setAudioUrl(payload.url);
+      const patchSong = (song: KaraokeProject['song']): KaraokeProject['song'] => ({
+        ...song,
+        audioUrl: payload.url,
+        audioFileName: derivedName,
+        audioFilePath: '',
+        youtubeVideoId: '',
+        youtubeUrl: '',
+        spotifyTrackId: '',
+        spotifyUrl: '',
+        spotifyCoverUrl: '',
+      });
+      setProject((prev) => ({ ...prev, song: patchSong(prev.song) }));
+      setEditorProject((prev) => ({ ...prev, song: patchSong(prev.song) }));
+      manualEditorRef.current?.attachMainMediaSource({
+        audioUrl: payload.url,
+        audioFileName: derivedName,
+      });
+      dismissCurrentMissingAudioPrompt();
+      showNotification(`Audio URL attached: ${derivedName}`);
+      return;
+    }
+
+    const nextAudioUrl = payload.audioPreviewUrl || '';
+    setAudioUrl(nextAudioUrl || null);
+    const patchSong = (song: KaraokeProject['song']): KaraokeProject['song'] => ({
+      ...song,
+      title: song.title || payload.title || song.title,
+      artist: song.artist || payload.artist || song.artist,
+      audioUrl: nextAudioUrl,
+      audioFileName: '',
+      audioFilePath: '',
+      youtubeVideoId: payload.youtubeVideoId || '',
+      youtubeUrl: payload.youtubeUrl || '',
+      spotifyTrackId: payload.spotifyTrackId || '',
+      spotifyUrl: payload.spotifyUrl || '',
+      spotifyCoverUrl: payload.spotifyCoverUrl || '',
+      duration:
+        typeof payload.duration === 'number' && payload.duration > 0
+          ? payload.duration
+          : song.duration,
+    });
+    setProject((prev) => ({ ...prev, song: patchSong(prev.song) }));
+    setEditorProject((prev) => ({ ...prev, song: patchSong(prev.song) }));
+    manualEditorRef.current?.attachMainMediaSource({
+      audioUrl: nextAudioUrl,
+      youtubeVideoId: payload.youtubeVideoId || '',
+      youtubeUrl: payload.youtubeUrl || '',
+      spotifyTrackId: payload.spotifyTrackId || '',
+      spotifyUrl: payload.spotifyUrl || '',
+      spotifyCoverUrl: payload.spotifyCoverUrl || '',
+      duration: payload.duration,
+      title: payload.title,
+      artist: payload.artist,
+    });
+    dismissCurrentMissingAudioPrompt();
+    showNotification(
+      payload.kind === 'spotify'
+        ? `Spotify song attached: ${payload.title || payload.spotifyTrackId}`
+        : `YouTube video attached (${payload.youtubeVideoId})`
+    );
   };
 
   const handleUpdateLines = useCallback((newLines: KaraokeLine[]) => {
@@ -1312,11 +1896,17 @@ export default function App() {
           ref={audioRef}
           src={audioUrl}
           onLoadedMetadata={() => {
+            recentlyLoadedMediaWatchRef.current = null;
             if (audioRef.current && pendingAudioSeekRef.current !== null) {
               const target = pendingAudioSeekRef.current;
               pendingAudioSeekRef.current = null;
               audioRef.current.currentTime = target;
             }
+          }}
+          onError={() => {
+            setIsPlaying(false);
+            playUntilRef.current = null;
+            handleLoadedMediaError({ kind: 'audio' });
           }}
           onEnded={() => {
             setIsPlaying(false);
@@ -1345,9 +1935,13 @@ export default function App() {
           ref={instAudioRef}
           src={instrumentalAudioUrl}
           onLoadedMetadata={() => {
+            recentlyLoadedInstWatchRef.current = null;
             if (hasInstrumentalRef.current) {
               syncInstToMainTime(lastCommittedTimeRef.current, isPlayingRef.current, true);
             }
+          }}
+          onError={() => {
+            handleLoadedMediaError({ kind: 'audio', role: 'instrumental' });
           }}
           onEnded={() => {
             if (instAudioRef.current) instAudioRef.current.pause();
@@ -1586,6 +2180,14 @@ export default function App() {
                             instAudioRef.current?.pause();
                             setIsPlaying(false);
                           }}
+                          onReady={() => {
+                            recentlyLoadedMediaWatchRef.current = null;
+                          }}
+                          onError={(code) => {
+                            playUntilRef.current = null;
+                            setIsPlaying(false);
+                            handleLoadedMediaError({ kind: 'youtube', errorCode: code });
+                          }}
                           onDurationChange={(dur) => {
                             if (dur > 0) {
                               pendingTesterSyncRef.current = true;
@@ -1651,6 +2253,7 @@ export default function App() {
                           muted={!isNoVocalActive}
                           volume={instVolume}
                           onReady={() => {
+                            recentlyLoadedInstWatchRef.current = null;
                             setInstEmbedError(null);
                             syncInstToMainTime(
                               lastCommittedTimeRef.current,
@@ -1660,11 +2263,7 @@ export default function App() {
                           }}
                           onError={(code) => {
                             setInstEmbedError(code);
-                            showNotification(
-                              code === 101 || code === 150
-                                ? 'This instrumental video blocks embedding (Error 101/150). Open the Instrumental tab to pick another track.'
-                                : `Failed to load instrumental video (Error ${code}).`
-                            );
+                            handleLoadedMediaError({ kind: 'youtube', errorCode: code, role: 'instrumental' });
                           }}
                           className={`w-full h-full transition ${
                             isNoVocalActive
@@ -1905,101 +2504,109 @@ export default function App() {
             </div>
 
             {/* Detailed Timeline & Word-level Sync Editor */}
-            <TimelineEditor
-              key={`timeline-${editorSessionKey}`}
-              lines={project.song.lines}
-              currentTime={currentTime}
-              isPlaying={isPlaying}
-              onSeek={handleSeek}
-              onPlayFromTime={handlePlayFromTime}
-              onTogglePlay={handleTogglePlay}
-              onUpdateLines={handleUpdateLines}
-              wipeColor={project.song.wipeColor}
-              lyricFormat={project.song.lyricFormat}
-              translationLanguage={project.song.translationLanguage}
-              onUpdateTranslationLanguage={handleUpdateTranslationLanguage}
-              onChangeLyricFormat={handleChangeLyricFormat}
-              songTitle={project.song.title}
-              artist={project.song.artist}
-            />
+            <Suspense fallback={null}>
+              <TimelineEditor
+                key={`timeline-${editorSessionKey}`}
+                lines={project.song.lines}
+                currentTime={currentTime}
+                isPlaying={isPlaying}
+                onSeek={handleSeek}
+                onPlayFromTime={handlePlayFromTime}
+                onTogglePlay={handleTogglePlay}
+                onUpdateLines={handleUpdateLines}
+                wipeColor={project.song.wipeColor}
+                lyricFormat={project.song.lyricFormat}
+                translationLanguage={project.song.translationLanguage}
+                onUpdateTranslationLanguage={handleUpdateTranslationLanguage}
+                onChangeLyricFormat={handleChangeLyricFormat}
+                songTitle={project.song.title}
+                artist={project.song.artist}
+              />
+            </Suspense>
           </div>
         )}
 
         {/* Tab 2: Instrumental Sync & Compare Studio */}
         {activePageView === 'instrumental' && (
-          <InstrumentalStudioPage
-            project={project}
-            audioUrl={audioUrl}
-            instrumentalAudioUrl={instrumentalAudioUrl}
-            onSelectInstrumentalAudioFile={(file, url) => {
-              if (instrumentalAudioUrl && instrumentalAudioUrl.startsWith('blob:') && instrumentalAudioUrl !== url) {
-                try {
-                  URL.revokeObjectURL(instrumentalAudioUrl);
-                } catch {
-                  // ignore
+          <Suspense fallback={null}>
+            <InstrumentalStudioPage
+              project={project}
+              audioUrl={audioUrl}
+              instrumentalAudioUrl={instrumentalAudioUrl}
+              onSelectInstrumentalAudioFile={(file, url) => {
+                if (instrumentalAudioUrl && instrumentalAudioUrl.startsWith('blob:') && instrumentalAudioUrl !== url) {
+                  try {
+                    URL.revokeObjectURL(instrumentalAudioUrl);
+                  } catch {
+                    // ignore
+                  }
                 }
-              }
-              setInstEmbedError(null);
-              setInstrumentalAudioFile(file);
-              setInstrumentalAudioUrl(url);
-              if (url) {
-                setIsInstrumentalMode(true);
-              }
-            }}
-            onClearInstrumentalAudio={() => {
-              if (instAudioRef.current) {
-                instAudioRef.current.pause();
-                instAudioRef.current.currentTime = 0;
-              }
-              if (instrumentalAudioUrl && instrumentalAudioUrl.startsWith('blob:')) {
-                try {
-                  URL.revokeObjectURL(instrumentalAudioUrl);
-                } catch {
-                  // ignore
+                recentlyLoadedInstWatchRef.current = null;
+                setInstEmbedError(null);
+                setInstrumentalAudioFile(file);
+                setInstrumentalAudioUrl(url);
+                if (url) {
+                  setIsInstrumentalMode(true);
                 }
-              }
-              setInstrumentalAudioFile(null);
-              setInstrumentalAudioUrl(null);
-            }}
-            onUpdateInstrumental={(patch: InstrumentalPatch) => {
-              pendingTesterSyncRef.current = true;
-              if (typeof patch.instrumentalOffsetSec === 'number') {
-                instrumentalOffsetRef.current = patch.instrumentalOffsetSec;
-              }
-              if (typeof patch.instrumentalTrimStartSec === 'number') {
-                instTrimStartRef.current = patch.instrumentalTrimStartSec;
-              }
-              if ('instrumentalTrimEndSec' in patch) {
-                instTrimEndRef.current = patch.instrumentalTrimEndSec;
-              }
-              if (Array.isArray(patch.instrumentalSceneMarkers)) {
-                instSceneMarkersRef.current = normalizeSceneMarkers(patch.instrumentalSceneMarkers);
-              }
+              }}
+              onClearInstrumentalAudio={() => {
+                if (instAudioRef.current) {
+                  instAudioRef.current.pause();
+                  instAudioRef.current.currentTime = 0;
+                }
+                if (instrumentalAudioUrl && instrumentalAudioUrl.startsWith('blob:')) {
+                  try {
+                    URL.revokeObjectURL(instrumentalAudioUrl);
+                  } catch {
+                    // ignore
+                  }
+                }
+                setInstrumentalAudioFile(null);
+                setInstrumentalAudioUrl(null);
+              }}
+              onUpdateInstrumental={(patch: InstrumentalPatch) => {
+                pendingTesterSyncRef.current = true;
+                if (typeof patch.instrumentalOffsetSec === 'number') {
+                  instrumentalOffsetRef.current = patch.instrumentalOffsetSec;
+                }
+                if (typeof patch.instrumentalTrimStartSec === 'number') {
+                  instTrimStartRef.current = patch.instrumentalTrimStartSec;
+                }
+                if ('instrumentalTrimEndSec' in patch) {
+                  instTrimEndRef.current = patch.instrumentalTrimEndSec;
+                }
+                if (Array.isArray(patch.instrumentalSceneMarkers)) {
+                  instSceneMarkersRef.current = normalizeSceneMarkers(patch.instrumentalSceneMarkers);
+                }
 
-              const updatedProject: KaraokeProject = {
-                ...project,
-                exportedAt: new Date().toISOString(),
-                song: {
-                  ...project.song,
-                  ...patch,
-                },
-              };
-              const nextHasInst = Boolean(
-                updatedProject.song.instrumentalYoutubeVideoId ||
-                  updatedProject.song.instrumentalAudioFileName ||
-                  instrumentalAudioUrlRef.current
-              );
-              if (nextHasInst && (patch.instrumentalYoutubeVideoId || patch.instrumentalAudioFileName)) {
-                setIsInstrumentalMode(true);
-              } else if (!nextHasInst) {
-                setIsInstrumentalMode(false);
+                const updatedProject: KaraokeProject = {
+                  ...project,
+                  exportedAt: new Date().toISOString(),
+                  song: {
+                    ...project.song,
+                    ...patch,
+                  },
+                };
+                const nextHasInst = Boolean(
+                  updatedProject.song.instrumentalYoutubeVideoId ||
+                    updatedProject.song.instrumentalAudioFileName ||
+                    instrumentalAudioUrlRef.current
+                );
+                if (nextHasInst && (patch.instrumentalYoutubeVideoId || patch.instrumentalAudioFileName)) {
+                  setIsInstrumentalMode(true);
+                } else if (!nextHasInst) {
+                  setIsInstrumentalMode(false);
+                }
+                setProject(updatedProject);
+                setEditorProject(updatedProject);
+                setTesterEditNonce((n) => n + 1);
+              }}
+              onInstrumentalMediaFailed={(detail) =>
+                handleLoadedMediaError({ ...detail, role: 'instrumental' })
               }
-              setProject(updatedProject);
-              setEditorProject(updatedProject);
-              setTesterEditNonce((n) => n + 1);
-            }}
-            onNotify={showNotification}
-          />
+              onNotify={showNotification}
+            />
+          </Suspense>
         )}
 
         {/* Tab 3: Transcriber Editor */}
@@ -2012,6 +2619,9 @@ export default function App() {
             onTranscriptionSuccess={stableOnTranscriptionSuccess}
             onResetApp={stableOnResetApp}
             onBackToStudio={stableOnBackToStudio}
+            onMissingAudioDetected={enqueueMissingAudioPrompt}
+            onCheckProjectInstrumentalAudio={checkLoadedProjectInstrumental}
+            onMediaLoadError={handleLoadedMediaError}
             onOpenInstrumentalTab={() => {
               manualEditorRef.current?.pausePlayback();
               syncFromTranscriberEditorToTester();
@@ -2033,61 +2643,81 @@ export default function App() {
 
       {/* Modals */}
       {isTranscribeOpen && (
-        <TranscribeModal
-          isOpen={isTranscribeOpen}
-          onClose={() => setIsTranscribeOpen(false)}
-          defaultLyricFormat={project.song.lyricFormat === 'nihongo' ? 'nihongo' : 'romaji'}
-          onTranscriptionSuccess={stableOnTranscriptionSuccess}
-          isExternalSongLocked={Boolean(
-            audioFile ||
-              audioUrl ||
-              project.song.youtubeVideoId ||
-              project.song.youtubeUrl ||
-              project.song.spotifyTrackId ||
-              project.song.spotifyUrl ||
-              project.song.lines.length > 0
-          )}
-          externalSongSummary={{
-            title: project.song.title,
-            artist: project.song.artist,
-            fileName: audioFile?.name || project.song.audioFileName || '',
-            youtubeUrl:
-              project.song.youtubeUrl ||
-              (project.song.youtubeVideoId ? `https://www.youtube.com/watch?v=${project.song.youtubeVideoId}` : ''),
-            spotifyUrl: project.song.spotifyUrl || '',
-            coverUrl: project.song.spotifyCoverUrl || '',
-            duration: project.song.duration,
-            lyricFormat: project.song.lyricFormat === 'nihongo' ? 'nihongo' : 'romaji',
-            lines: project.song.lines,
-          }}
-          onResetAll={() => handleFullResetApp({ keepTranscribeModalOpen: true })}
-          onOpenAiConfig={() => setIsAiConfigOpen(true)}
-        />
+        <Suspense fallback={null}>
+          <TranscribeModal
+            isOpen={isTranscribeOpen}
+            onClose={() => setIsTranscribeOpen(false)}
+            defaultLyricFormat={project.song.lyricFormat === 'nihongo' ? 'nihongo' : 'romaji'}
+            onTranscriptionSuccess={stableOnTranscriptionSuccess}
+            isExternalSongLocked={Boolean(
+              audioFile ||
+                audioUrl ||
+                project.song.youtubeVideoId ||
+                project.song.youtubeUrl ||
+                project.song.spotifyTrackId ||
+                project.song.spotifyUrl ||
+                project.song.lines.length > 0
+            )}
+            externalSongSummary={{
+              title: project.song.title,
+              artist: project.song.artist,
+              fileName: audioFile?.name || project.song.audioFileName || '',
+              youtubeUrl:
+                project.song.youtubeUrl ||
+                (project.song.youtubeVideoId ? `https://www.youtube.com/watch?v=${project.song.youtubeVideoId}` : ''),
+              spotifyUrl: project.song.spotifyUrl || '',
+              coverUrl: project.song.spotifyCoverUrl || '',
+              duration: project.song.duration,
+              lyricFormat: project.song.lyricFormat === 'nihongo' ? 'nihongo' : 'romaji',
+              lines: project.song.lines,
+            }}
+            onResetAll={() => handleFullResetApp({ keepTranscribeModalOpen: true })}
+            onOpenAiConfig={() => setIsAiConfigOpen(true)}
+          />
+        </Suspense>
       )}
 
       {isJsonModalOpen && (
-        <JsonExportModal
-          isOpen={isJsonModalOpen}
-          onClose={() => setIsJsonModalOpen(false)}
-          project={project}
-        />
+        <Suspense fallback={null}>
+          <JsonExportModal
+            isOpen={isJsonModalOpen}
+            onClose={() => setIsJsonModalOpen(false)}
+            project={project}
+          />
+        </Suspense>
       )}
 
       {isAiConfigOpen && (
-        <AiConfigModal
-          isOpen={isAiConfigOpen}
-          onClose={() => setIsAiConfigOpen(false)}
-          onConfigSaved={(summary) => {
-            const label =
-              summary.activeProviders.length > 0
-                ? summary.activeProviders.map((p) => p.toUpperCase()).join(', ')
-                : 'Manual / No-AI Mode';
-            showNotification(`API Key saved (${label})`);
-          }}
-        />
+        <Suspense fallback={null}>
+          <AiConfigModal
+            isOpen={isAiConfigOpen}
+            onClose={() => setIsAiConfigOpen(false)}
+            onConfigSaved={(summary) => {
+              const label =
+                summary.activeProviders.length > 0
+                  ? summary.activeProviders.map((p) => p.toUpperCase()).join(', ')
+                  : 'Manual / No-AI Mode';
+              showNotification(`API Key saved (${label})`);
+            }}
+          />
+        </Suspense>
       )}
 
-      <KonamiEasterEgg />
+      {missingAudioPrompt && (
+        <Suspense fallback={null}>
+          <MissingAudioModal
+            isOpen={true}
+            info={missingAudioPrompt}
+            onClose={dismissCurrentMissingAudioPrompt}
+            onSelectAudioFile={handleMissingAudioFileSelected}
+            onSelectMediaUrl={handleMissingMediaUrlSelected}
+          />
+        </Suspense>
+      )}
+
+      <Suspense fallback={null}>
+        <KonamiEasterEgg />
+      </Suspense>
     </div>
   );
 }

@@ -13,6 +13,7 @@ import { Type, ThinkingLevel } from '@google/genai';
 import {
   createMultiProviderAiClient,
   hasAnyConfiguredAiProvider,
+  getConfiguredAiProviders,
   getAiConfigStatusSummary,
   validateSafeAiBaseUrl,
   cleanEnvKey,
@@ -109,15 +110,27 @@ const PORT = process.env.NODE_ENV === 'production' ? (Number(process.env.PORT) |
 app.use(express.json({ limit: '100mb' }));
 app.use(express.urlencoded({ limit: '100mb', extended: true }));
 
-const ai = createMultiProviderAiClient(loadPortableEnv, async (p) =>
-  transcribeWithLocalWhisperCli({
-    envFilePath: resolveWritableEnvPath(),
-    ffmpegPath: getFfmpegBinaryPath(),
-    audioBase64: p.audioBase64,
-    mimeType: p.mimeType,
-    requestedModel: p.model,
-    promptHint: p.promptHint,
-  })
+const ai = createMultiProviderAiClient(
+  loadPortableEnv,
+  async (p) =>
+    transcribeWithLocalWhisperCli({
+      envFilePath: resolveWritableEnvPath(),
+      ffmpegPath: getFfmpegBinaryPath(),
+      audioBase64: p.audioBase64,
+      mimeType: p.mimeType,
+      requestedModel: p.model,
+      promptHint: p.promptHint,
+      languageHint: p.languageHint,
+    }),
+  async (jpText: string) => {
+    try {
+      const tok = await getKuromojiTokenizer().catch(() => null);
+      if (!tok) return '';
+      return convertJapaneseLineWithKuromoji(tok, jpText).romanization || '';
+    } catch {
+      return '';
+    }
+  }
 );
 
 function isFatalApiError(err: any): boolean {
@@ -1488,10 +1501,20 @@ async function refineNoAiDraftWithAi(
       };
       const pass1Prompt = `Align vocal start ("s") and end ("e") in seconds (${maxAllowed > 0 ? `0..${opts.duration?.toFixed(2)}s` : 'start..end'}) for "${opts.songTitle || 'Song'}" (0..${pass1Input.length - 1}):
 ${JSON.stringify(pass1Input)}`;
-      const pass1Models = [
-        { model: 'gemini-3.1-flash-lite', thinking: ThinkingLevel.LOW, timeoutMs: 28000 },
-        { model: 'gemini-4-hydrogen', thinking: ThinkingLevel.LOW, timeoutMs: 36000 },
-      ];
+      const activePrimaryProvider = getConfiguredAiProviders()[0];
+      const isWhisperPass1 = activePrimaryProvider === 'whisper';
+      const pass1Models = isWhisperPass1
+        ? [
+            {
+              model: 'whisper-local',
+              thinking: ThinkingLevel.LOW,
+              timeoutMs: 0,
+            },
+          ]
+        : [
+            { model: 'gemini-3.1-flash-lite', thinking: ThinkingLevel.LOW, timeoutMs: 28000 },
+            { model: 'gemini-4-hydrogen', thinking: ThinkingLevel.LOW, timeoutMs: 36000 },
+          ];
       for (const p1Cfg of pass1Models) {
         try {
           const p1Res = await withTimeout(
@@ -1567,13 +1590,17 @@ ${JSON.stringify(pass1Input)}`;
     },
   };
 
-  // Prioritize gemini-4-hydrogen (with gemini-3.1-flash-lite fallback) on focused ~25s audio/video clips for high vocal timing accuracy.
-  // Skip text-only AI guessing when line anchors are already synced so AI tokens are spent strictly on vocal word-detailing.
+  const activePass2Provider = getConfiguredAiProviders()[0];
+  const isWhisperPass2 = activePass2Provider === 'whisper';
   const modelsToTry: Array<{ model: string; thinking: ThinkingLevel; useAudio: boolean; timeoutMs: number }> = hasAnyAudioMedia
-    ? [
-        { model: 'gemini-4-hydrogen', thinking: ThinkingLevel.LOW, useAudio: true, timeoutMs: 42000 },
-        { model: 'gemini-3.1-flash-lite', thinking: ThinkingLevel.LOW, useAudio: true, timeoutMs: 36000 },
-      ]
+    ? isWhisperPass2
+      ? [
+          { model: 'whisper-local', thinking: ThinkingLevel.LOW, useAudio: true, timeoutMs: 0 },
+        ]
+      : [
+          { model: 'gemini-4-hydrogen', thinking: ThinkingLevel.LOW, useAudio: true, timeoutMs: 42000 },
+          { model: 'gemini-3.1-flash-lite', thinking: ThinkingLevel.LOW, useAudio: true, timeoutMs: 36000 },
+        ]
     : opts.hasSyncedAnchors
       ? []
       : [
@@ -1590,9 +1617,10 @@ ${JSON.stringify(pass1Input)}`;
   }
 
   // Write full inline audio once to /tmp if we can slice per-chunk windows for multi-chunk audio tracks
+  // (Skip slicing for Offline Whisper so Pass-2 reuses the full-song cached Whisper tokens in 0ms instead of running CLI 12x!)
   let inlineTmpAudioPath: string | null = null;
   const sliceCleanupPaths: string[] = [];
-  const shouldSliceInlineAudio = hasInlineAudio && lineAnchorsReliable && chunkStarts.length > 1;
+  const shouldSliceInlineAudio = hasInlineAudio && !isWhisperPass2 && lineAnchorsReliable && chunkStarts.length > 1;
   if (shouldSliceInlineAudio && opts.audioData?.base64) {
     try {
       const mimeLower = opts.audioData.mimeType.toLowerCase();
@@ -2040,6 +2068,8 @@ const AUDIO_CACHE_TTL_MS = 30 * 60 * 1000;
 
 // Transcription endpoint
 app.post('/api/transcribe-song', async (req, res) => {
+  req.setTimeout(0);
+  res.setTimeout(0);
   try {
     const {
       audioBase64,
@@ -2081,8 +2111,16 @@ app.post('/api/transcribe-song', async (req, res) => {
     const wikiUrlSig = cleanAudioWikiUrl
       ? crypto.createHash('sha1').update(cleanAudioWikiUrl).digest('hex').slice(0, 8)
       : 'nowiki';
+    loadPortableEnv();
+    const activeProvidersNow = getConfiguredAiProviders();
+    const primaryAudioProvider = activeProvidersNow[0] || 'none';
+    const isWhisperPrimary = primaryAudioProvider === 'whisper';
+    const providerSig = isWhisperPrimary
+      ? `whisper:${process.env.LOCAL_WHISPER_MODEL || 'default'}`
+      : primaryAudioProvider;
+
     const audioHash = crypto.createHash('sha256').update(cleanBase64).digest('hex').slice(0, 24);
-    const audioCacheKey = `${audioHash}|${isRomaji ? 'romaji' : 'nihongo'}|${refSig}|${wikiUrlSig}|${theme}|${wipeColor}`;
+    const audioCacheKey = `${audioHash}|${providerSig}|${isRomaji ? 'romaji' : 'nihongo'}|${refSig}|${wikiUrlSig}|${theme}|${wipeColor}`;
     const cachedAudio = audioTranscribeCache.get(audioCacheKey);
     if (cachedAudio && Date.now() - cachedAudio.cachedAt < AUDIO_CACHE_TTL_MS) {
       return res.json(cachedAudio.payload);
@@ -2160,8 +2198,8 @@ app.post('/api/transcribe-song', async (req, res) => {
     let audioHasSyncedAnchors = true;
 
     // Background No-AI First (0 Pass-1 AI tokens): check LRCLIB synced timestamps before calling full-song Gemini Pass 1.
-    // When synced line timestamps already exist (+ optional Wiki/User Reference alignment), skip Pass 1 completely and let Pass 2 detail words!
-    if (songTitle || artist || audioFileName || earlyWikiMatch) {
+    // Skip this pre-bypass when Offline Whisper is explicitly primary so local audio transcription actually runs on the uploaded track.
+    if (!isWhisperPrimary && (songTitle || artist || audioFileName || earlyWikiMatch)) {
       try {
         const cleanBgTitle = (earlyWikiMatch?.title || songTitle || audioFileName || '')
           .replace(/\.[^/.]+$/, '')
@@ -2230,17 +2268,25 @@ ${referenceLines.map((rl, idx) => `[${idx}] ${rl}`).join('\n')}`
       },
     };
 
-    // Smart model routing: when lyrics text is already known (reference/wiki), fast flash-lite locks line anchors with near-zero thinking tokens;
-    // when unknown audio transcription is needed, hydrogen handles transcription cleanly with flash-lite fallback.
-    const candidateModels: Array<{ model: string; thinking: ThinkingLevel }> = hasReferenceLines
+    // Smart model routing: when Offline Whisper is primary, run once until finished (no artificial timeout);
+    // otherwise use fast flash-lite + hydrogen fallback.
+    const candidateModels: Array<{ model: string; thinking: ThinkingLevel; timeoutMs: number }> = isWhisperPrimary
       ? [
-          { model: 'gemini-3.1-flash-lite', thinking: ThinkingLevel.MINIMAL },
-          { model: 'gemini-4-hydrogen', thinking: ThinkingLevel.LOW },
+          {
+            model: 'whisper-local',
+            thinking: ThinkingLevel.LOW,
+            timeoutMs: 0,
+          },
         ]
-      : [
-          { model: 'gemini-4-hydrogen', thinking: ThinkingLevel.LOW },
-          { model: 'gemini-3.1-flash-lite', thinking: ThinkingLevel.MINIMAL },
-        ];
+      : hasReferenceLines
+        ? [
+            { model: 'gemini-3.1-flash-lite', thinking: ThinkingLevel.MINIMAL, timeoutMs: 34000 },
+            { model: 'gemini-4-hydrogen', thinking: ThinkingLevel.LOW, timeoutMs: 46000 },
+          ]
+        : [
+            { model: 'gemini-4-hydrogen', thinking: ThinkingLevel.LOW, timeoutMs: 46000 },
+            { model: 'gemini-3.1-flash-lite', thinking: ThinkingLevel.MINIMAL, timeoutMs: 34000 },
+          ];
 
     const acousticSystemInstruction = hasReferenceLines
       ? `Vocal line synchronizer. Match every numbered reference line [0]..[${referenceLines.length - 1}] 1:1 with exact vocal startTime and endTime (decimal seconds). Output JSON.${numericDuration > 0 ? ` Max=${numericDuration.toFixed(2)}s.` : ''}`
@@ -2296,7 +2342,7 @@ ${referenceLines.map((rl, idx) => `[${idx}] ${rl}`).join('\n')}`
 
     if (!parsed && hasAiProvider) for (const cfgEntry of candidateModels) {
       try {
-        console.log(`Attempting audio transcription Pass-1 with model: ${cfgEntry.model}`);
+        console.log(`Attempting audio transcription Pass-1 with model: ${cfgEntry.model} (primary=${primaryAudioProvider})`);
         const modelConfig: any = {
           systemInstruction: acousticSystemInstruction,
           responseMimeType: 'application/json',
@@ -2310,7 +2356,7 @@ ${referenceLines.map((rl, idx) => `[${idx}] ${rl}`).join('\n')}`
             contents: { parts: [audioPart, { text: promptText }] },
             config: modelConfig,
           }),
-          cfgEntry.model === 'gemini-4-hydrogen' ? 46000 : 34000,
+          cfgEntry.timeoutMs,
           `Audio transcription (${cfgEntry.model})`
         );
 
@@ -2331,7 +2377,7 @@ ${referenceLines.map((rl, idx) => `[${idx}] ${rl}`).join('\n')}`
               candidateParsed.lines = mappedLines;
             }
             parsed = candidateParsed;
-            console.log(`Successfully generated Pass-1 transcription using ${cfgEntry.model}`);
+            console.log(`Successfully generated Pass-1 transcription using ${response.providerUsed || cfgEntry.model}`);
             break;
           }
         }
@@ -2343,6 +2389,14 @@ ${referenceLines.map((rl, idx) => `[${idx}] ${rl}`).join('\n')}`
           return res.status(403).json({
             error: extractCleanAiErrorMessage(err) || 'API authentication or permission error.',
           });
+        }
+        // Surface explicit Offline Whisper setup errors instead of silently substituting LRCLIB
+        const errMsg = String(err?.message || '');
+        if (
+          isWhisperPrimary &&
+          (/not installed yet|No Offline Whisper model/i.test(errMsg))
+        ) {
+          return res.status(400).json({ error: errMsg });
         }
         if (isQuotaError(err)) break;
         await sleep(250);
@@ -2556,7 +2610,7 @@ ${referenceLines.map((rl, idx) => `[${idx}] ${rl}`).join('\n')}`
           sourceLabel: 'uploaded-audio-pass2',
           hasSyncedAnchors: true,
           preserveExactLineText: true,
-          audioData: { base64: cleanBase64, mimeType: mimeType || 'audio/mp3' },
+          audioData: { base64: cleanBase64, mimeType: effectiveMimeType || mimeType || 'audio/mp3' },
         });
         if (pass2Out.refinedByAi && pass2Out.lines.length === rawLines.length) {
           rawLines = pass2Out.lines;
@@ -2701,13 +2755,13 @@ ${referenceLines.map((rl, idx) => `[${idx}] ${rl}`).join('\n')}`
       }
       let wordSpecs: TargetWordSpec[] = [];
 
-      if (!isRomaji && kuroConv && kuroConv.words.length > 0 && rawHasJp && !rawLineText.includes(' ')) {
+      if (kuroConv && kuroConv.words.length > 0 && rawHasJp && (!rawLineText.includes(' ') || isRomaji)) {
         wordSpecs = kuroConv.words.map((kw) => ({
-          text: kw.japaneseText || kw.text,
+          text: isRomaji ? (kw.romanization || kw.text) : (kw.japaneseText || kw.text),
           romanization: kw.romanization,
           japaneseText: kw.japaneseText || kw.text,
           furigana: kw.furigana || '',
-          hint: kw.furigana || kw.romanization,
+          hint: isRomaji ? (kw.romanization || kw.furigana) : (kw.furigana || kw.romanization),
         }));
       } else {
         const rawTokens = tokenizeLineForWords(rawLineText, isRomaji);
@@ -6495,6 +6549,9 @@ function parseLrcSyncedLines(
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return promise;
+  }
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`));
@@ -10256,7 +10313,8 @@ app.get('/api/ai-config', async (req, res) => {
       if (!validateSafeAiBaseUrl(process.env.LOCAL_WHISPER_BASE_URL) && whisperStatus.autoBaseUrl) {
         envUpdates.LOCAL_WHISPER_BASE_URL = whisperStatus.autoBaseUrl;
       }
-      // If a downloaded model exists and none is set (or current preset isn't installed), select first installed model
+      // If a downloaded model exists and none is set (or current preset isn't installed), select first installed model;
+      // otherwise pre-select hardware-recommended preset when LOCAL_WHISPER_MODEL is empty
       if (whisperStatus.installedModels.length > 0) {
         const currentPreset = resolveWhisperModelPresetId(process.env.LOCAL_WHISPER_MODEL);
         const hasCurrent =
@@ -10264,6 +10322,8 @@ app.get('/api/ai-config', async (req, res) => {
         if (!hasCurrent) {
           envUpdates.LOCAL_WHISPER_MODEL = `Systran/faster-whisper-${whisperStatus.installedModels[0].id}`;
         }
+      } else if (!(process.env.LOCAL_WHISPER_MODEL || '').trim() && whisperStatus.hardware?.recommendedModelValue) {
+        envUpdates.LOCAL_WHISPER_MODEL = whisperStatus.hardware.recommendedModelValue;
       }
       if (Object.keys(envUpdates).length > 0) {
         upsertEnvFileValues(envFilePath, envUpdates);
@@ -10500,6 +10560,73 @@ app.post('/api/ai-config', (req, res) => {
   }
 });
 
+const ALLOWED_LOCAL_AUDIO_EXTENSIONS = new Set([
+  '.mp3',
+  '.wav',
+  '.flac',
+  '.m4a',
+  '.aac',
+  '.ogg',
+  '.opus',
+  '.wma',
+  '.webm',
+  '.mp4',
+  '.mov',
+]);
+
+function resolveAllowedLocalAudioPath(rawPath: unknown): string | null {
+  if (typeof rawPath !== 'string') return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0')) return null;
+  const normalized = path.resolve(trimmed);
+  const ext = path.extname(normalized).toLowerCase();
+  if (!ALLOWED_LOCAL_AUDIO_EXTENSIONS.has(ext)) return null;
+  return normalized;
+}
+
+app.get('/api/local-audio/check', async (req, res) => {
+  if (!isLocalEnvEditableRequest(req)) {
+    return res.status(403).json({ exists: false });
+  }
+  const targetPath = resolveAllowedLocalAudioPath(req.query.path);
+  if (!targetPath) {
+    return res.json({ exists: false });
+  }
+  try {
+    const stat = await fs.promises.stat(targetPath);
+    if (!stat.isFile() || stat.size <= 0) {
+      return res.json({ exists: false });
+    }
+    return res.json({
+      exists: true,
+      resolvedPath: targetPath,
+      fileName: path.basename(targetPath),
+      sizeBytes: stat.size,
+    });
+  } catch {
+    return res.json({ exists: false });
+  }
+});
+
+app.get('/api/local-audio/stream', async (req, res) => {
+  if (!isLocalEnvEditableRequest(req)) {
+    return res.status(403).json({ error: 'Local file streaming is only allowed on localhost/desktop.' });
+  }
+  const targetPath = resolveAllowedLocalAudioPath(req.query.path);
+  if (!targetPath) {
+    return res.status(400).json({ error: 'Invalid or unsupported audio file path.' });
+  }
+  try {
+    const stat = await fs.promises.stat(targetPath);
+    if (!stat.isFile()) {
+      return res.status(404).json({ error: 'Audio file not found.' });
+    }
+    return res.sendFile(targetPath);
+  } catch {
+    return res.status(404).json({ error: 'Audio file not found.' });
+  }
+});
+
 // Start server with Vite middleware in dev or static files in prod
 async function startServer(overridePort?: number): Promise<{ server: import('http').Server; port: number }> {
   const isElectron = process.env.IS_ELECTRON_APP === '1';
@@ -10536,6 +10663,8 @@ async function startServer(overridePort?: number): Promise<{ server: import('htt
   return await new Promise((resolve, reject) => {
     const bindPort = (portToTry: number, allowFallbackToZero: boolean) => {
       const server = app.listen(portToTry, targetHost, () => {
+        server.requestTimeout = 0;
+        server.timeout = 0;
         const addr = server.address();
         const boundPort = typeof addr === 'object' && addr ? addr.port : portToTry;
         console.log(`Server listening on http://${targetHost}:${boundPort}`);

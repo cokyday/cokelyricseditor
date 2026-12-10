@@ -101,6 +101,216 @@ export function resolveWhisperModelPresetId(rawModel: string | undefined): Whisp
   return null;
 }
 
+export interface DetectedGpuInfo {
+  name: string;
+  vendor: 'nvidia' | 'amd' | 'intel' | 'apple' | 'other';
+  vramMb: number;
+  cudaAvailable: boolean;
+  cudaVersion?: string;
+  isDiscrete: boolean;
+}
+
+export interface PcHardwareProfile {
+  platform: string;
+  arch: string;
+  cpuModel: string;
+  cpuCores: number;
+  totalRamGb: number;
+  gpus: DetectedGpuInfo[];
+  bestGpu: DetectedGpuInfo | null;
+  recommendedAccelerator: 'cuda' | 'vulkan' | 'blas' | 'cpu';
+  recommendedModelId: WhisperModelPresetId;
+  recommendedModelValue: string;
+  recommendationReason: string;
+}
+
+let cachedHardwareProfile: { ts: number; data: PcHardwareProfile } | null = null;
+const HARDWARE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function classifyGpuVendor(name: string): {
+  vendor: DetectedGpuInfo['vendor'];
+  isDiscrete: boolean;
+} {
+  const lower = name.toLowerCase();
+  if (/nvidia|geforce|rtx|gtx|quadro|tesla|titan/.test(lower)) {
+    return { vendor: 'nvidia', isDiscrete: !/tegra/.test(lower) };
+  }
+  if (/amd|radeon/.test(lower)) {
+    const isIgpu = /radeon\s*\(?tm\)?\s*graphics|vega\s*\d*\s*graphics|780m|680m|660m/i.test(lower);
+    return { vendor: 'amd', isDiscrete: !isIgpu || /\brx\b|\bpro\b|\bxt\b/.test(lower) };
+  }
+  if (/intel/.test(lower)) {
+    const isArc = /\barc\b/.test(lower);
+    return { vendor: 'intel', isDiscrete: isArc };
+  }
+  if (/apple/.test(lower)) {
+    return { vendor: 'apple', isDiscrete: false };
+  }
+  return { vendor: 'other', isDiscrete: false };
+}
+
+function scoreGpu(g: DetectedGpuInfo): number {
+  let score = 0;
+  if (g.cudaAvailable) score += 2000;
+  if (g.vendor === 'nvidia') score += 1000;
+  else if (g.vendor === 'amd' && g.isDiscrete) score += 700;
+  else if (g.vendor === 'intel' && g.isDiscrete) score += 550;
+  else if (g.vendor === 'apple') score += 600;
+  else if (g.isDiscrete) score += 400;
+  else score += 100;
+  score += Math.min(24000, Math.max(0, g.vramMb)) / 24;
+  return score;
+}
+
+export async function detectPcHardwareProfile(): Promise<PcHardwareProfile> {
+  if (cachedHardwareProfile && Date.now() - cachedHardwareProfile.ts <= HARDWARE_CACHE_TTL_MS) {
+    return cachedHardwareProfile.data;
+  }
+
+  const cpus = os.cpus() || [];
+  const cpuModel = (cpus[0]?.model || 'CPU').trim();
+  const cpuCores = Math.max(1, cpus.length || 2);
+  const totalRamGb = Number((os.totalmem() / (1024 ** 3)).toFixed(1));
+  const gpuMap = new Map<string, DetectedGpuInfo>();
+
+  // 1. Probe NVIDIA driver & CUDA runtime directly via nvidia-smi (fast, accurate VRAM even > 4 GB)
+  let cudaVersionGlobal: string | undefined;
+  try {
+    const [smiFull, smiCsv] = await Promise.all([
+      execFileAsync('nvidia-smi', [], { timeout: 2000 }).catch(() => null),
+      execFileAsync(
+        'nvidia-smi',
+        ['--query-gpu=name,memory.total', '--format=csv,noheader,nounits'],
+        { timeout: 2000 }
+      ).catch(() => null),
+    ]);
+    if (smiFull?.stdout) {
+      const m = smiFull.stdout.match(/CUDA Version:\s*([\d.]+)/i);
+      if (m && m[1]) cudaVersionGlobal = m[1];
+    }
+    if (smiCsv?.stdout) {
+      for (const rawLine of smiCsv.stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const parts = line.split(',');
+        const name = (parts[0] || '').trim();
+        const vramMb = Math.round(Number((parts[1] || '0').trim()) || 0);
+        if (!name || /failed|error/i.test(name)) continue;
+        gpuMap.set(name.toLowerCase(), {
+          name,
+          vendor: 'nvidia',
+          vramMb,
+          cudaAvailable: true,
+          cudaVersion: cudaVersionGlobal,
+          isDiscrete: true,
+        });
+      }
+    }
+  } catch {
+    // nvidia-smi unavailable
+  }
+
+  // 2. Query Windows display adapters (covers NVIDIA without smi, AMD Radeon, Intel Arc/UHD)
+  if (process.platform === 'win32') {
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json -Compress',
+        ],
+        { timeout: 3000 }
+      );
+      const rawJson = (stdout || '').trim();
+      if (rawJson) {
+        const parsed = JSON.parse(rawJson);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of list) {
+          const name = String(item?.Name || '').trim();
+          if (!name || /microsoft basic|remote desktop|virtual/i.test(name)) continue;
+          const key = name.toLowerCase();
+          if (gpuMap.has(key)) continue;
+          // Also avoid duplicating nvidia-smi entry under slightly different prefix
+          const alreadyNvidia = Array.from(gpuMap.values()).some(
+            (existing) => existing.vendor === 'nvidia' && (key.includes(existing.name.toLowerCase()) || existing.name.toLowerCase().includes(key))
+          );
+          if (alreadyNvidia) continue;
+          const cls = classifyGpuVendor(name);
+          const adapterRamMb = Math.round((Number(item?.AdapterRAM) || 0) / (1024 * 1024));
+          gpuMap.set(key, {
+            name,
+            vendor: cls.vendor,
+            vramMb: adapterRamMb,
+            cudaAvailable: false,
+            isDiscrete: cls.isDiscrete,
+          });
+        }
+      }
+    } catch {
+      // ignore WMI/CIM failure
+    }
+  } else if (process.platform === 'darwin' && process.arch === 'arm64') {
+    gpuMap.set('apple-silicon', {
+      name: 'Apple Silicon Unified GPU (Metal)',
+      vendor: 'apple',
+      vramMb: Math.round(totalRamGb * 1024),
+      cudaAvailable: false,
+      isDiscrete: false,
+    });
+  }
+
+  const gpus = Array.from(gpuMap.values()).sort((a, b) => scoreGpu(b) - scoreGpu(a));
+  const bestGpu = gpus[0] || null;
+
+  let recommendedAccelerator: PcHardwareProfile['recommendedAccelerator'] = 'cpu';
+  if (bestGpu?.cudaAvailable) {
+    recommendedAccelerator = 'cuda';
+  } else if (bestGpu && bestGpu.isDiscrete) {
+    recommendedAccelerator = 'vulkan';
+  } else if (bestGpu?.vendor === 'apple') {
+    recommendedAccelerator = 'cpu';
+  }
+
+  const hasFastGpu = Boolean(
+    bestGpu && ((bestGpu.cudaAvailable && bestGpu.vramMb >= 3500) || (bestGpu.isDiscrete && bestGpu.vramMb >= 3500))
+  );
+
+  let recommendedModelId: WhisperModelPresetId = 'small';
+  let recommendationReason = '';
+  if (hasFastGpu && totalRamGb >= 7.5) {
+    recommendedModelId = 'large-v3-turbo';
+    recommendationReason = `Recommended for JP + EN songs (uses ${bestGpu!.name}${bestGpu!.vramMb > 0 ? `, ${(bestGpu!.vramMb / 1024).toFixed(0)} GB VRAM` : ''})`;
+  } else if (totalRamGb >= 12 && cpuCores >= 6) {
+    recommendedModelId = 'large-v3-turbo';
+    recommendationReason = `Recommended for JP + EN songs (${totalRamGb} GB RAM, ${cpuCores} threads)`;
+  } else if (totalRamGb >= 7.5) {
+    recommendedModelId = 'small';
+    recommendationReason = `Balanced speed & accuracy for ${totalRamGb} GB RAM (pair with Reference Lyrics for best sync)`;
+  } else {
+    recommendedModelId = 'base';
+    recommendationReason = `Lightweight preset for ${totalRamGb} GB RAM — fast & stable`;
+  }
+
+  const profile: PcHardwareProfile = {
+    platform: process.platform,
+    arch: process.arch,
+    cpuModel,
+    cpuCores,
+    totalRamGb,
+    gpus,
+    bestGpu,
+    recommendedAccelerator,
+    recommendedModelId,
+    recommendedModelValue: `Systran/faster-whisper-${recommendedModelId}`,
+    recommendationReason,
+  };
+
+  cachedHardwareProfile = { ts: Date.now(), data: profile };
+  return profile;
+}
+
 export function getWhisperWorkspaceDir(envFilePath: string): string {
   const baseDir = envFilePath ? path.dirname(envFilePath) : process.cwd();
   return path.join(baseDir, 'whisper');
@@ -110,6 +320,7 @@ function getEngineSearchDirs(whisperDir: string): string[] {
   const home = os.homedir();
   const localAppData = process.env.LOCALAPPDATA || '';
   const dirs = [
+    path.join(whisperDir, 'bin-gpu'),
     path.join(whisperDir, 'bin'),
     whisperDir,
     path.join(whisperDir, 'bin', 'Release'),
@@ -279,15 +490,33 @@ export function getInstalledWhisperModels(
   return found;
 }
 
+export type WhisperEngineBackend = 'cuda' | 'vulkan' | 'blas' | 'cpu' | 'http' | 'none';
+
 export interface DetectedWhisperStatus {
   engineInstalled: boolean;
   enginePath: string | null;
+  cpuFallbackEnginePath: string | null;
   engineKind: 'cli' | 'http' | 'none';
+  engineBackend: WhisperEngineBackend;
   detectedHttpUrl: string | null;
   autoBaseUrl: string | null;
   installedModels: Array<{ id: string; fileName: string; filePath: string; sizeBytes: number }>;
   canDownloadEngineOnThisOs: boolean;
+  hardware: PcHardwareProfile;
   download: WhisperDownloadProgress;
+}
+
+function detectEngineBackendFromBinaryDir(exePath: string): WhisperEngineBackend {
+  try {
+    const dir = path.dirname(exePath);
+    const entries = fs.readdirSync(dir).map((f) => f.toLowerCase());
+    if (entries.some((f) => /cublas|ggml-cuda|cudart/.test(f))) return 'cuda';
+    if (entries.some((f) => /ggml-vulkan|vulkan/.test(f))) return 'vulkan';
+    if (entries.some((f) => /openblas|ggml-blas|blas/.test(f))) return 'blas';
+  } catch {
+    // ignore unreadable directory
+  }
+  return 'cpu';
 }
 
 export async function detectLocalWhisperStatus(envFilePath: string): Promise<DetectedWhisperStatus> {
@@ -303,7 +532,14 @@ export async function detectLocalWhisperStatus(envFilePath: string): Promise<Det
     enginePath = await findExecutableOnPath(exeNames);
   }
 
-  const detectedHttpUrl = await probeRunningLocalWhisperHttpServer();
+  const cpuOnlyDirs = searchDirs.filter((d) => !d.endsWith(`${path.sep}bin-gpu`) && !d.endsWith('/bin-gpu'));
+  const cpuFallbackEnginePath = findExecutableInDirs(cpuOnlyDirs, exeNames);
+
+  const [detectedHttpUrl, hardware] = await Promise.all([
+    probeRunningLocalWhisperHttpServer(),
+    detectPcHardwareProfile(),
+  ]);
+
   const installedModels = getInstalledWhisperModels(
     whisperDir,
     enginePath ? path.dirname(enginePath) : null
@@ -315,16 +551,25 @@ export async function detectLocalWhisperStatus(envFilePath: string): Promise<Det
     : detectedHttpUrl
       ? 'http'
       : 'none';
+  const engineBackend: WhisperEngineBackend = enginePath
+    ? detectEngineBackendFromBinaryDir(enginePath)
+    : detectedHttpUrl
+      ? 'http'
+      : 'none';
   const autoBaseUrl = detectedHttpUrl || (enginePath ? 'local://whisper-cli' : null);
 
   return {
     engineInstalled,
     enginePath,
+    cpuFallbackEnginePath:
+      cpuFallbackEnginePath && cpuFallbackEnginePath !== enginePath ? cpuFallbackEnginePath : null,
     engineKind,
+    engineBackend,
     detectedHttpUrl,
     autoBaseUrl,
     installedModels,
     canDownloadEngineOnThisOs: process.platform === 'win32',
+    hardware,
     download: getWhisperDownloadProgress(),
   };
 }
@@ -445,52 +690,79 @@ export async function downloadWhisperEngine(
 
   const whisperDir = getWhisperWorkspaceDir(envFilePath);
   const binDir = path.join(whisperDir, 'bin');
-  const zipPath = path.join(whisperDir, 'whisper-bin-x64.zip');
+  const binGpuDir = path.join(whisperDir, 'bin-gpu');
+  const cpuZipPath = path.join(whisperDir, 'whisper-bin-x64.zip');
+  const gpuZipPath = path.join(whisperDir, 'whisper-gpu-x64.zip');
 
   currentDownloadState = {
     active: true,
     kind: 'engine',
     targetId: 'whisper-bin-x64',
-    stage: 'Checking latest Whisper release...',
+    stage: 'Detecting PC GPU & checking latest Whisper release...',
     downloadedBytes: 0,
     totalBytes: 0,
     progressPct: 0,
   };
 
   try {
-    const releaseRes = await fetch('https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest', {
-      headers: {
-        'User-Agent': 'cokelyrics-sync-studio',
-        Accept: 'application/vnd.github+json',
-      },
-      signal: AbortSignal.timeout(20000),
-    });
+    const [hardware, releaseRes] = await Promise.all([
+      detectPcHardwareProfile(),
+      fetch('https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest', {
+        headers: {
+          'User-Agent': 'cokelyrics-sync-studio',
+          Accept: 'application/vnd.github+json',
+        },
+        signal: AbortSignal.timeout(20000),
+      }),
+    ]);
 
     if (!releaseRes.ok) {
       throw new Error(`Could not query GitHub Releases (${releaseRes.status})`);
     }
     const releaseJson: any = await releaseRes.json();
     const assets: any[] = Array.isArray(releaseJson?.assets) ? releaseJson.assets : [];
-    const winAsset =
-      assets.find((a) => String(a?.name || '').toLowerCase() === 'whisper-bin-x64.zip') ||
-      assets.find((a) => /whisper.*bin.*x64\.zip$/i.test(String(a?.name || '')));
 
-    if (!winAsset?.browser_download_url || !isAllowedGithubReleaseUrl(winAsset.browser_download_url)) {
+    // 1. Pick guaranteed universal CPU build
+    const cpuAsset =
+      assets.find((a) => String(a?.name || '').toLowerCase() === 'whisper-bin-x64.zip') ||
+      assets.find((a) => /^whisper-bin-win-x64\.zip$/i.test(String(a?.name || ''))) ||
+      assets.find((a) => /whisper.*bin.*x64\.zip$/i.test(String(a?.name || '')) && !/cublas|blas|vulkan/i.test(String(a?.name || '')));
+
+    if (!cpuAsset?.browser_download_url || !isAllowedGithubReleaseUrl(cpuAsset.browser_download_url)) {
       throw new Error('Windows x64 Whisper binary package not found in latest release.');
     }
 
+    // 2. Pick optional matching GPU asset if user has NVIDIA CUDA or Vulkan GPU
+    let gpuAsset: any = null;
+    if (hardware.recommendedAccelerator === 'cuda' && hardware.bestGpu) {
+      const majorVer = (hardware.bestGpu.cudaVersion || '').split('.')[0];
+      if (majorVer === '11' || majorVer === '12') {
+        gpuAsset = assets.find((a) =>
+          new RegExp(`cublas-${majorVer}.*x64\\.zip$`, 'i').test(String(a?.name || ''))
+        );
+      }
+      if (!gpuAsset) {
+        gpuAsset =
+          assets.find((a) => /cublas-12.*x64\.zip$/i.test(String(a?.name || ''))) ||
+          assets.find((a) => /cublas.*x64\.zip$/i.test(String(a?.name || '')));
+      }
+    } else if (hardware.recommendedAccelerator === 'vulkan') {
+      gpuAsset = assets.find((a) => /vulkan.*(win.*)?x64\.zip$/i.test(String(a?.name || '')));
+    }
+
+    // Install universal CPU build (serves as standalone & safe fallback)
     await downloadFileWithProgress({
-      url: winAsset.browser_download_url,
-      destPath: zipPath,
+      url: cpuAsset.browser_download_url,
+      destPath: cpuZipPath,
       kind: 'engine',
       targetId: 'whisper-bin-x64',
-      stageLabel: 'Downloading Offline Whisper engine...',
+      stageLabel: 'Downloading Offline Whisper engine (CPU base)...',
       validateRedirectHost: isAllowedGithubReleaseUrl,
     });
 
     currentDownloadState = {
       ...currentDownloadState,
-      stage: 'Extracting Whisper files...',
+      stage: 'Extracting Whisper CPU files...',
       progressPct: 99,
     };
 
@@ -498,22 +770,63 @@ export async function downloadWhisperEngine(
       fs.mkdirSync(binDir, { recursive: true });
     }
 
-    // Extract safely using Windows built-in PowerShell Expand-Archive
     await execFileAsync(
       'powershell.exe',
       [
         '-NoProfile',
         '-NonInteractive',
         '-Command',
-        `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${binDir.replace(/'/g, "''")}' -Force`,
+        `Expand-Archive -LiteralPath '${cpuZipPath.replace(/'/g, "''")}' -DestinationPath '${binDir.replace(/'/g, "''")}' -Force`,
       ],
       { timeout: 60000 }
     );
-
     try {
-      if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
+      if (fs.existsSync(cpuZipPath)) fs.unlinkSync(cpuZipPath);
     } catch {
       // ignore cleanup
+    }
+
+    // Best-effort install matching GPU build into bin-gpu/ without risking the CPU engine
+    if (gpuAsset?.browser_download_url && isAllowedGithubReleaseUrl(gpuAsset.browser_download_url)) {
+      try {
+        await downloadFileWithProgress({
+          url: gpuAsset.browser_download_url,
+          destPath: gpuZipPath,
+          kind: 'engine',
+          targetId: String(gpuAsset.name || 'whisper-gpu'),
+          stageLabel: `Downloading GPU acceleration (${hardware.bestGpu?.name || hardware.recommendedAccelerator.toUpperCase()})...`,
+          validateRedirectHost: isAllowedGithubReleaseUrl,
+        });
+
+        currentDownloadState = {
+          ...currentDownloadState,
+          stage: 'Extracting GPU acceleration files...',
+          progressPct: 99,
+        };
+
+        if (!fs.existsSync(binGpuDir)) {
+          fs.mkdirSync(binGpuDir, { recursive: true });
+        }
+
+        await execFileAsync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            `Expand-Archive -LiteralPath '${gpuZipPath.replace(/'/g, "''")}' -DestinationPath '${binGpuDir.replace(/'/g, "''")}' -Force`,
+          ],
+          { timeout: 60000 }
+        );
+      } catch (gpuErr: any) {
+        console.warn('GPU Whisper add-on skipped cleanly (CPU fallback active):', gpuErr?.message || gpuErr);
+      } finally {
+        try {
+          if (fs.existsSync(gpuZipPath)) fs.unlinkSync(gpuZipPath);
+        } catch {
+          // ignore cleanup
+        }
+      }
     }
 
     const detected = await detectLocalWhisperStatus(envFilePath);
@@ -525,7 +838,10 @@ export async function downloadWhisperEngine(
     currentDownloadState = {
       active: false,
       kind: null,
-      stage: 'Offline Whisper installed and ready.',
+      stage:
+        detected.engineBackend === 'cuda' || detected.engineBackend === 'vulkan'
+          ? `Offline Whisper installed (${detected.engineBackend.toUpperCase()} GPU + CPU fallback ready).`
+          : 'Offline Whisper installed and ready.',
       downloadedBytes: currentDownloadState.downloadedBytes,
       totalBytes: currentDownloadState.totalBytes,
       progressPct: 100,
@@ -608,6 +924,152 @@ function parseWhisperClockToSeconds(clock: string | undefined): number {
   return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
 }
 
+export interface LocalWhisperVerboseOutput {
+  text: string;
+  duration?: number;
+  segments: Array<{ start: number; end: number; text: string }>;
+  words: Array<{ word: string; start: number; end: number }>;
+}
+
+const WHISPER_RESULT_CACHE_TTL_MS = 10 * 60 * 1000;
+const whisperCliCache = new Map<string, { ts: number; data: LocalWhisperVerboseOutput }>();
+const inFlightWhisperJobs = new Map<string, Promise<LocalWhisperVerboseOutput>>();
+
+function isWhisperHallucinationOrMusicTag(rawText: string, promptHint?: string): boolean {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return true;
+  if (/^[\s♪♫★☆()\[\]{}<>「」『』【】.,!?…—–\-~〜、。\u3000]+$/.test(trimmed)) return true;
+  if (/^[\[(](?:blank_audio|music|silence|applause|laughter|singing|noise|音楽|拍手|歓声|無音|笑い)[\])]$/i.test(trimmed)) {
+    return true;
+  }
+
+  const lower = trimmed.toLowerCase();
+  const hintLower = (promptHint || '').toLowerCase();
+  const suspiciousOutros = [
+    'thank you for watching',
+    'thanks for watching',
+    'please subscribe',
+    'subtitles by',
+    'amara.org',
+    'ご視聴ありがとう',
+    'チャンネル登録',
+    '高評価よろしく',
+  ];
+  for (const phrase of suspiciousOutros) {
+    if (lower.includes(phrase) && !hintLower.includes(phrase)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractWordsFromWhisperSegment(
+  item: any,
+  txt: string,
+  startSec: number,
+  endSec: number
+): Array<{ word: string; start: number; end: number }> {
+  const rawTokens: any[] = Array.isArray(item?.tokens) ? item.tokens : [];
+  const tokenCandidates: Array<{ text: string; start: number; end: number }> = [];
+  let pendingPiece = '';
+  let pendingStart: number | null = null;
+  let pendingEnd: number | null = null;
+
+  for (const tk of rawTokens) {
+    const tkText = String(tk?.text || '');
+    if (!tkText || /^\[_[^\]]+\]$|^<\|[^|]+\|>$/.test(tkText.trim())) continue;
+
+    const rawFrom =
+      typeof tk?.offsets?.from === 'number'
+        ? tk.offsets.from / 1000
+        : tk?.timestamps?.from
+          ? parseWhisperClockToSeconds(tk.timestamps.from)
+          : NaN;
+    const rawTo =
+      typeof tk?.offsets?.to === 'number'
+        ? tk.offsets.to / 1000
+        : tk?.timestamps?.to
+          ? parseWhisperClockToSeconds(tk.timestamps.to)
+          : NaN;
+
+    if (!Number.isFinite(rawFrom) || !Number.isFinite(rawTo)) continue;
+    const s = Math.max(startSec, Math.min(endSec, rawFrom));
+    const e = Math.max(s, Math.min(endSec, rawTo));
+
+    if (tkText.includes('\uFFFD')) {
+      pendingPiece += tkText.replace(/\uFFFD/g, '');
+      if (pendingStart === null) pendingStart = s;
+      pendingEnd = e;
+      continue;
+    }
+
+    const combinedText = pendingPiece + tkText;
+    const combStart = pendingStart !== null ? Math.min(pendingStart, s) : s;
+    const combEnd = pendingEnd !== null ? Math.max(pendingEnd, e) : e;
+    pendingPiece = '';
+    pendingStart = null;
+    pendingEnd = null;
+
+    if (!combinedText.trim()) continue;
+    tokenCandidates.push({ text: combinedText, start: combStart, end: Math.max(combStart + 0.02, combEnd) });
+  }
+
+  // Merge leading-space / subword tokens into clean words when timestamps vary meaningfully
+  const distinctStarts = new Set(tokenCandidates.map((t) => t.start.toFixed(2)));
+  const span = Math.max(0.12, endSec - startSec);
+  const firstStart = tokenCandidates[0]?.start ?? startSec;
+  const lastEnd = tokenCandidates[tokenCandidates.length - 1]?.end ?? endSec;
+  const hasGenuineTokenTiming =
+    tokenCandidates.length >= 2 &&
+    distinctStarts.size >= 2 &&
+    lastEnd - firstStart >= Math.min(0.15, span * 0.12);
+
+  if (hasGenuineTokenTiming) {
+    const merged: Array<{ word: string; start: number; end: number }> = [];
+    for (const tc of tokenCandidates) {
+      const startsNewWord = /^\s/.test(tc.text) || merged.length === 0;
+      const cleanTxt = tc.text.trim();
+      if (!cleanTxt) continue;
+      if (startsNewWord) {
+        merged.push({
+          word: cleanTxt,
+          start: Number(tc.start.toFixed(2)),
+          end: Number(Math.max(tc.start + 0.04, tc.end).toFixed(2)),
+        });
+      } else {
+        const prev = merged[merged.length - 1];
+        prev.word += cleanTxt;
+        prev.end = Number(Math.max(prev.end, tc.end, prev.start + 0.04).toFixed(2));
+      }
+    }
+    if (merged.length > 0) {
+      return merged;
+    }
+  }
+
+  // Fallback proportional split when Whisper binary didn't emit granular token offsets
+  const hasSpaces = /\s/.test(txt.trim());
+  const pieces = hasSpaces
+    ? txt.trim().split(/\s+/).filter(Boolean)
+    : txt.trim().split('').filter((ch) => ch.trim().length > 0);
+  if (pieces.length === 0) return [];
+  const totalChars = pieces.reduce((acc, w) => acc + Math.max(1, w.length), 0);
+  let cursor = startSec;
+  const out: Array<{ word: string; start: number; end: number }> = [];
+  pieces.forEach((piece, idx) => {
+    const frac = Math.max(1, piece.length) / Math.max(1, totalChars);
+    const wDur = idx === pieces.length - 1 ? Math.max(0.04, endSec - cursor) : Math.max(0.04, span * frac);
+    const wEnd = idx === pieces.length - 1 ? endSec : Math.min(endSec, cursor + wDur);
+    out.push({
+      word: piece,
+      start: Number(cursor.toFixed(2)),
+      end: Number(Math.max(cursor + 0.04, wEnd).toFixed(2)),
+    });
+    cursor = wEnd;
+  });
+  return out;
+}
+
 export async function transcribeWithLocalWhisperCli(params: {
   envFilePath: string;
   ffmpegPath: string;
@@ -615,12 +1077,8 @@ export async function transcribeWithLocalWhisperCli(params: {
   mimeType: string;
   requestedModel: string;
   promptHint?: string;
-}): Promise<{
-  text: string;
-  duration?: number;
-  segments: Array<{ start: number; end: number; text: string }>;
-  words: Array<{ word: string; start: number; end: number }>;
-}> {
+  languageHint?: string;
+}): Promise<LocalWhisperVerboseOutput> {
   const status = await detectLocalWhisperStatus(params.envFilePath);
   if (!status.enginePath) {
     throw new Error(
@@ -639,116 +1097,181 @@ export async function transcribeWithLocalWhisperCli(params: {
     );
   }
 
-  const tmpDir = os.tmpdir();
-  const uid = crypto.randomBytes(6).toString('hex');
   const cleanB64 = params.audioBase64.replace(/^data:[^;]+;base64,/, '');
-  const ext = params.mimeType.includes('wav')
-    ? 'wav'
-    : params.mimeType.includes('m4a') || params.mimeType.includes('mp4')
-      ? 'm4a'
-      : params.mimeType.includes('ogg')
-        ? 'ogg'
-        : params.mimeType.includes('webm')
-          ? 'webm'
-          : 'mp3';
+  const audioBuf = Buffer.from(cleanB64, 'base64');
+  const langArg =
+    params.languageHint && /^[a-z]{2,4}$/i.test(params.languageHint.trim())
+      ? params.languageHint.trim().toLowerCase()
+      : 'auto';
 
-  const inputFile = path.join(tmpDir, `cw_in_${uid}.${ext}`);
-  const wavFile = path.join(tmpDir, `cw_wav_${uid}.wav`);
-  const outPrefix = path.join(tmpDir, `cw_out_${uid}`);
-  const outJsonFile = `${outPrefix}.json`;
+  const audioHash = crypto.createHash('sha1').update(audioBuf).digest('hex');
+  const cacheKey = `${audioHash}::${chosenModel.id}::${langArg}`;
 
-  try {
-    fs.writeFileSync(inputFile, Buffer.from(cleanB64, 'base64'));
+  const cached = whisperCliCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts <= WHISPER_RESULT_CACHE_TTL_MS) {
+    return cached.data;
+  }
 
-    await execFileAsync(
-      params.ffmpegPath,
-      ['-y', '-i', inputFile, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wavFile],
-      { timeout: 60000 }
-    );
+  const inFlight = inFlightWhisperJobs.get(cacheKey);
+  if (inFlight) {
+    return await inFlight;
+  }
 
-    const cpuCount = Math.max(2, Math.min(8, os.cpus().length || 4));
-    const cliArgs = [
-      '-m',
-      chosenModel.filePath,
-      '-f',
-      wavFile,
-      '-l',
-      'auto',
-      '-t',
-      String(cpuCount),
-      '-oj',
-      '-of',
-      outPrefix,
-    ];
-    if (params.promptHint && params.promptHint.trim()) {
-      cliArgs.push('--prompt', params.promptHint.trim().slice(0, 220));
-    }
+  const jobPromise = (async (): Promise<LocalWhisperVerboseOutput> => {
+    const tmpDir = os.tmpdir();
+    const uid = crypto.randomBytes(6).toString('hex');
+    const ext = params.mimeType.includes('wav')
+      ? 'wav'
+      : params.mimeType.includes('m4a') || params.mimeType.includes('mp4')
+        ? 'm4a'
+        : params.mimeType.includes('ogg')
+          ? 'ogg'
+          : params.mimeType.includes('webm')
+            ? 'webm'
+            : 'mp3';
 
-    await execFileAsync(status.enginePath, cliArgs, {
-      timeout: 5 * 60 * 1000,
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    const inputFile = path.join(tmpDir, `cw_in_${uid}.${ext}`);
+    const wavFile = path.join(tmpDir, `cw_wav_${uid}.wav`);
+    const outPrefix = path.join(tmpDir, `cw_out_${uid}`);
+    const outJsonFile = `${outPrefix}.json`;
 
-    if (!fs.existsSync(outJsonFile)) {
-      throw new Error('Offline Whisper finished without producing transcription output.');
-    }
+    try {
+      fs.writeFileSync(inputFile, audioBuf);
 
-    const parsed = JSON.parse(fs.readFileSync(outJsonFile, 'utf8'));
-    const rawItems: any[] = Array.isArray(parsed?.transcription) ? parsed.transcription : [];
+      await execFileAsync(
+        params.ffmpegPath,
+        ['-y', '-i', inputFile, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wavFile]
+      );
 
-    const segments: Array<{ start: number; end: number; text: string }> = [];
-    const words: Array<{ word: string; start: number; end: number }> = [];
+      const cpuCount = Math.max(2, Math.min(8, os.cpus().length || 4));
+      const cleanPrompt =
+        params.promptHint &&
+        params.promptHint.trim() &&
+        !/[\[{]"i":|Align vocal|Output JSON|Karaoke word/i.test(params.promptHint)
+          ? params.promptHint.trim().slice(0, 200)
+          : '';
 
-    for (const item of rawItems) {
-      const txt = String(item?.text || '').trim();
-      if (!txt) continue;
+      const buildCliArgs = (jsonFlag: '-ojf' | '-oj', forceCpuFlag = false) => {
+        const args = [
+          '-m',
+          chosenModel.filePath,
+          '-f',
+          wavFile,
+          '-l',
+          langArg,
+          '-t',
+          String(cpuCount),
+          jsonFlag,
+          '-of',
+          outPrefix,
+        ];
+        if (forceCpuFlag) {
+          args.push('-ng');
+        }
+        if (cleanPrompt) {
+          args.push('--prompt', cleanPrompt);
+        }
+        return args;
+      };
 
-      const startSec =
-        typeof item?.offsets?.from === 'number'
-          ? item.offsets.from / 1000
-          : parseWhisperClockToSeconds(item?.timestamps?.from);
-      const rawEndSec =
-        typeof item?.offsets?.to === 'number'
-          ? item.offsets.to / 1000
-          : parseWhisperClockToSeconds(item?.timestamps?.to);
-      const endSec = Math.max(startSec + 0.15, rawEndSec);
+      const runWhisperBinaryWithJsonFallback = async (exePath: string, forceCpuFlag = false) => {
+        const execOpts = {
+          cwd: path.dirname(exePath),
+          maxBuffer: 32 * 1024 * 1024,
+        };
+        try {
+          await execFileAsync(exePath, buildCliArgs('-ojf', forceCpuFlag), execOpts);
+        } catch (ojfErr: any) {
+          if (!fs.existsSync(outJsonFile)) {
+            await execFileAsync(exePath, buildCliArgs('-oj', forceCpuFlag), execOpts);
+          } else {
+            throw ojfErr;
+          }
+        }
+        if (!fs.existsSync(outJsonFile)) {
+          throw new Error('Offline Whisper finished without producing transcription output.');
+        }
+      };
 
-      segments.push({
-        start: Number(startSec.toFixed(2)),
-        end: Number(endSec.toFixed(2)),
-        text: txt,
-      });
-
-      const pieces = txt.split(/\s+/).filter(Boolean);
-      const span = Math.max(0.12, endSec - startSec);
-      const totalChars = pieces.reduce((acc, w) => acc + Math.max(1, w.length), 0);
-      let cursor = startSec;
-      pieces.forEach((piece, idx) => {
-        const frac = Math.max(1, piece.length) / Math.max(1, totalChars);
-        const wDur = idx === pieces.length - 1 ? Math.max(0.04, endSec - cursor) : Math.max(0.04, span * frac);
-        const wEnd = idx === pieces.length - 1 ? endSec : Math.min(endSec, cursor + wDur);
-        words.push({
-          word: piece,
-          start: Number(cursor.toFixed(2)),
-          end: Number(Math.max(cursor + 0.04, wEnd).toFixed(2)),
-        });
-        cursor = wEnd;
-      });
-    }
-
-    return {
-      text: segments.map((s) => s.text).join(' '),
-      duration: segments.length > 0 ? segments[segments.length - 1].end : undefined,
-      segments,
-      words,
-    };
-  } finally {
-    for (const f of [inputFile, wavFile, outJsonFile]) {
       try {
-        if (fs.existsSync(f)) fs.unlinkSync(f);
-      } catch {
-        // ignore cleanup
+        console.log(
+          `Running Offline Whisper (${chosenModel.id}, backend=${status.engineBackend}, gpu=${status.hardware.bestGpu?.name || 'CPU'}, lang=${langArg})`
+        );
+        await runWhisperBinaryWithJsonFallback(status.enginePath!, false);
+      } catch (primaryErr: any) {
+        if (status.cpuFallbackEnginePath) {
+          console.warn(
+            `GPU Whisper (${status.engineBackend}) unavailable/failed (${primaryErr?.message || primaryErr}); falling back automatically to CPU engine...`
+          );
+          await runWhisperBinaryWithJsonFallback(status.cpuFallbackEnginePath, true);
+        } else if (status.engineBackend !== 'cpu') {
+          console.warn(
+            `GPU Whisper execution failed (${primaryErr?.message || primaryErr}); retrying in CPU mode (-ng)...`
+          );
+          await runWhisperBinaryWithJsonFallback(status.enginePath!, true);
+        } else {
+          throw primaryErr;
+        }
+      }
+
+      const parsed = JSON.parse(fs.readFileSync(outJsonFile, 'utf8'));
+      const rawItems: any[] = Array.isArray(parsed?.transcription) ? parsed.transcription : [];
+
+      const segments: Array<{ start: number; end: number; text: string }> = [];
+      const words: Array<{ word: string; start: number; end: number }> = [];
+
+      for (const item of rawItems) {
+        const txt = String(item?.text || '').trim();
+        if (!txt || isWhisperHallucinationOrMusicTag(txt, cleanPrompt)) continue;
+
+        const startSec =
+          typeof item?.offsets?.from === 'number'
+            ? item.offsets.from / 1000
+            : parseWhisperClockToSeconds(item?.timestamps?.from);
+        const rawEndSec =
+          typeof item?.offsets?.to === 'number'
+            ? item.offsets.to / 1000
+            : parseWhisperClockToSeconds(item?.timestamps?.to);
+        const endSec = Math.max(startSec + 0.15, rawEndSec);
+
+        segments.push({
+          start: Number(startSec.toFixed(2)),
+          end: Number(endSec.toFixed(2)),
+          text: txt,
+        });
+
+        words.push(...extractWordsFromWhisperSegment(item, txt, startSec, endSec));
+      }
+
+      const result: LocalWhisperVerboseOutput = {
+        text: segments.map((s) => s.text).join(' '),
+        duration: segments.length > 0 ? segments[segments.length - 1].end : undefined,
+        segments,
+        words,
+      };
+
+      // Cache up to 6 entries
+      if (whisperCliCache.size >= 6) {
+        const oldestKey = whisperCliCache.keys().next().value;
+        if (oldestKey) whisperCliCache.delete(oldestKey);
+      }
+      whisperCliCache.set(cacheKey, { ts: Date.now(), data: result });
+      return result;
+    } finally {
+      for (const f of [inputFile, wavFile, outJsonFile]) {
+        try {
+          if (fs.existsSync(f)) fs.unlinkSync(f);
+        } catch {
+          // ignore cleanup
+        }
       }
     }
+  })();
+
+  inFlightWhisperJobs.set(cacheKey, jobPromise);
+  try {
+    return await jobPromise;
+  } finally {
+    inFlightWhisperJobs.delete(cacheKey);
   }
 }

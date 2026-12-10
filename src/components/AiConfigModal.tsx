@@ -28,14 +28,40 @@ export interface WhisperDownloadProgress {
   error?: string;
 }
 
+export interface DetectedGpuInfo {
+  name: string;
+  vendor: 'nvidia' | 'amd' | 'intel' | 'apple' | 'other';
+  vramMb: number;
+  cudaAvailable: boolean;
+  cudaVersion?: string;
+  isDiscrete: boolean;
+}
+
+export interface PcHardwareProfile {
+  platform: string;
+  arch: string;
+  cpuModel: string;
+  cpuCores: number;
+  totalRamGb: number;
+  gpus: DetectedGpuInfo[];
+  bestGpu: DetectedGpuInfo | null;
+  recommendedAccelerator: 'cuda' | 'vulkan' | 'blas' | 'cpu';
+  recommendedModelId: string;
+  recommendedModelValue: string;
+  recommendationReason: string;
+}
+
 export interface DetectedWhisperStatus {
   engineInstalled: boolean;
   enginePath: string | null;
+  cpuFallbackEnginePath?: string | null;
   engineKind: 'cli' | 'http' | 'none';
+  engineBackend?: 'cuda' | 'vulkan' | 'blas' | 'cpu' | 'http' | 'none';
   detectedHttpUrl: string | null;
   autoBaseUrl: string | null;
   installedModels: Array<{ id: string; fileName: string; filePath: string; sizeBytes: number }>;
   canDownloadEngineOnThisOs: boolean;
+  hardware?: PcHardwareProfile;
   download: WhisperDownloadProgress;
 }
 
@@ -94,7 +120,7 @@ const WHISPER_MODEL_PRESETS = [
   {
     id: 'small',
     value: 'Systran/faster-whisper-small',
-    label: 'Small (~466 MB) — Recommended balance for Japanese',
+    label: 'Small (~466 MB) — Fast + Good with Reference Lyrics',
     downloadable: true,
   },
   {
@@ -112,19 +138,19 @@ const WHISPER_MODEL_PRESETS = [
   {
     id: 'medium',
     value: 'Systran/faster-whisper-medium',
-    label: 'Medium (~1.5 GB) — High accuracy for vocals',
+    label: 'Medium (~1.5 GB) — High accuracy for JP vocals',
     downloadable: true,
   },
   {
     id: 'large-v3-turbo',
     value: 'Systran/faster-whisper-large-v3-turbo',
-    label: 'Large-v3-Turbo (~1.5 GB) — Fast + High accuracy',
+    label: 'Large-v3-Turbo (~1.5 GB) — Recommended for JP + EN songs',
     downloadable: true,
   },
   {
     id: 'large-v3',
     value: 'Systran/faster-whisper-large-v3',
-    label: 'Large-v3 (~2.9 GB) — Best accuracy (GPU recommended)',
+    label: 'Large-v3 (~2.9 GB) — Maximum accuracy (slow on CPU)',
     downloadable: true,
   },
   {
@@ -207,7 +233,10 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
       data.providers.whisper?.baseUrl || data.whisperStatus?.autoBaseUrl || '';
     setLocalWhisperBaseUrl(autoDetectedOrSavedUrl);
 
-    const loadedWhisperModel = data.providers.whisper?.model || 'Systran/faster-whisper-small';
+    const loadedWhisperModel =
+      data.providers.whisper?.model ||
+      data.whisperStatus?.hardware?.recommendedModelValue ||
+      'Systran/faster-whisper-small';
     if (WHISPER_PRESET_VALUES.has(loadedWhisperModel)) {
       setLocalWhisperModelSelect(loadedWhisperModel);
       setLocalWhisperCustomModel('');
@@ -341,11 +370,14 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
       setWhisperStatus((prev) => ({
         engineInstalled: prev?.engineInstalled ?? false,
         enginePath: prev?.enginePath ?? null,
+        cpuFallbackEnginePath: prev?.cpuFallbackEnginePath ?? null,
         engineKind: prev?.engineKind ?? 'none',
+        engineBackend: prev?.engineBackend ?? 'none',
         detectedHttpUrl: prev?.detectedHttpUrl ?? null,
         autoBaseUrl: prev?.autoBaseUrl ?? null,
         installedModels: prev?.installedModels ?? [],
         canDownloadEngineOnThisOs: prev?.canDownloadEngineOnThisOs ?? true,
+        hardware: prev?.hardware,
         download: data.download,
       }));
     } catch {
@@ -371,11 +403,14 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
       setWhisperStatus((prev) => ({
         engineInstalled: prev?.engineInstalled ?? false,
         enginePath: prev?.enginePath ?? null,
+        cpuFallbackEnginePath: prev?.cpuFallbackEnginePath ?? null,
         engineKind: prev?.engineKind ?? 'none',
+        engineBackend: prev?.engineBackend ?? 'none',
         detectedHttpUrl: prev?.detectedHttpUrl ?? null,
         autoBaseUrl: prev?.autoBaseUrl ?? null,
         installedModels: prev?.installedModels ?? [],
         canDownloadEngineOnThisOs: prev?.canDownloadEngineOnThisOs ?? true,
+        hardware: prev?.hardware,
         download: data.download,
       }));
     } catch {
@@ -882,9 +917,13 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                         <span>
                           {whisperStatus?.engineKind === 'http'
                             ? 'Whisper Server Detected'
-                            : whisperStatus?.engineInstalled
-                              ? 'Whisper Installed'
-                              : 'Configured'}
+                            : whisperStatus?.engineBackend === 'cuda'
+                              ? 'Whisper Installed (CUDA GPU)'
+                              : whisperStatus?.engineBackend === 'vulkan'
+                                ? 'Whisper Installed (Vulkan GPU)'
+                                : whisperStatus?.engineInstalled
+                                  ? 'Whisper Installed (CPU)'
+                                  : 'Configured'}
                         </span>
                       </span>
                     ) : (
@@ -893,20 +932,29 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                       </span>
                     )}
 
-                    {canEdit && !whisperStatus?.engineInstalled && (
+                    {canEdit &&
+                      (!whisperStatus?.engineInstalled ||
+                        (whisperStatus?.engineKind === 'cli' &&
+                          whisperStatus?.engineBackend === 'cpu' &&
+                          whisperStatus?.hardware?.recommendedAccelerator &&
+                          whisperStatus.hardware.recommendedAccelerator !== 'cpu')) && (
                       <button
                         type="button"
                         onClick={handleDownloadWhisperEngine}
                         disabled={isDownloading}
                         className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
-                        title="Download and install standalone Offline Whisper engine automatically"
+                        title={
+                          whisperStatus?.engineInstalled
+                            ? 'Download GPU acceleration engine (keeps safe CPU fallback)'
+                            : 'Download and install Offline Whisper (auto-picks GPU + CPU fallback)'
+                        }
                       >
                         {isDownloading && whisperStatus?.download.kind === 'engine' ? (
                           <Loader2 className="w-3 h-3 animate-spin" />
                         ) : (
                           <Download className="w-3 h-3" />
                         )}
-                        <span>Download Whisper</span>
+                        <span>{whisperStatus?.engineInstalled ? 'Enable GPU' : 'Download Whisper'}</span>
                       </button>
                     )}
 
@@ -932,6 +980,32 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                     )}
                   </div>
                 </div>
+
+                {/* Detected PC Specs & Automatic Hardware Recommendation */}
+                {whisperStatus?.hardware && (
+                  <div className="px-3 py-2 rounded-lg bg-zinc-900/70 border border-zinc-800/90 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 text-[11px]">
+                    <div className="text-zinc-300">
+                      <span className="text-zinc-500 font-medium">Detected PC: </span>
+                      <span className="font-mono text-zinc-200">
+                        {whisperStatus.hardware.cpuCores} threads · {whisperStatus.hardware.totalRamGb} GB RAM
+                      </span>
+                      {whisperStatus.hardware.bestGpu && (
+                        <>
+                          <span className="text-zinc-500"> · Best GPU: </span>
+                          <span className="text-cyan-300 font-medium">
+                            {whisperStatus.hardware.bestGpu.name}
+                            {whisperStatus.hardware.bestGpu.vramMb > 0
+                              ? ` (${(whisperStatus.hardware.bestGpu.vramMb / 1024).toFixed(1).replace(/\.0$/, '')} GB)`
+                              : ''}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <span className="text-[10.5px] text-emerald-300/90">
+                      {whisperStatus.hardware.recommendationReason}
+                    </span>
+                  </div>
+                )}
 
                 {/* Live Download Progress Bar */}
                 {whisperStatus?.download?.active && (
@@ -1031,9 +1105,11 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
                     >
                       {WHISPER_MODEL_PRESETS.map((preset) => {
                         const downloaded = installedModelIds.has(preset.id.toLowerCase());
+                        const isHardwareRecommended =
+                          whisperStatus?.hardware?.recommendedModelId?.toLowerCase() === preset.id.toLowerCase();
                         return (
                           <option key={preset.value} value={preset.value}>
-                            {downloaded ? `✓ [Installed] ${preset.label}` : preset.label}
+                            {`${downloaded ? '✓ [Installed] ' : ''}${isHardwareRecommended ? '★ [Best for your PC] ' : ''}${preset.label}`}
                           </option>
                         );
                       })}

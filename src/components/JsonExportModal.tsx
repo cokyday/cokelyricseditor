@@ -170,6 +170,9 @@ export const JsonExportModal: React.FC<JsonExportModalProps> = ({
     artist: project.song?.artist || '',
     lyricFormat: project.song?.lyricFormat || (isRomaji ? 'romaji' : 'japanese'),
     audioFileName: project.song?.audioFileName || '',
+    audioFilePath: project.song?.audioFilePath || '',
+    instrumentalAudioFileName: project.song?.instrumentalAudioFileName || '',
+    instrumentalAudioFilePath: project.song?.instrumentalAudioFilePath || '',
     audioDuration: duration,
     rawLyricsText: linesWithReadings.map((l) => l.text).join('\n'),
     markerA: 0,
@@ -190,6 +193,8 @@ export const JsonExportModal: React.FC<JsonExportModalProps> = ({
     })),
     song: {
       ...project.song,
+      audioFilePath: project.song?.audioFilePath || '',
+      instrumentalAudioFilePath: project.song?.instrumentalAudioFilePath || '',
       mainVolume: 100,
       instrumentalVolume: 100,
       theme: project.song?.theme || 'black',

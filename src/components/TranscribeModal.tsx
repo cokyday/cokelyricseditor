@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import React, { Suspense, useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import {
   Upload,
   Music,
@@ -51,6 +51,7 @@ import {
   ParsedTranscriptCue,
   THIRD_PARTY_IMPORT_ACCEPT,
 } from '../utils/thirdPartyTranscriptParser';
+import { getLocalFilePath } from '../utils/desktopFilePath';
 import { WikiColorSegment } from '../utils/helloProLyricsWiki';
 import {
   WikiLookupApiResult,
@@ -60,7 +61,9 @@ import {
   fetchHelloProWikiColors,
 } from '../utils/wikiColorAutoSync';
 import { YouTubeMiniPlayer } from './YouTubeMiniPlayer';
-import { AiConfigModal } from './AiConfigModal';
+const AiConfigModal = React.lazy(() =>
+  import('./AiConfigModal').then((m) => ({ default: m.AiConfigModal }))
+);
 import {
   ExtractorStatusModal,
   ExtractorCooldownStatus,
@@ -2225,6 +2228,7 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
             artist: rawProj.artist || rawProj.song?.artist || '',
             audioUrl: '',
             audioFileName: rawProj.song?.audioFileName || rawProj.audioFileName || '',
+            audioFilePath: rawProj.song?.audioFilePath || rawProj.audioFilePath || '',
             youtubeVideoId: rawProj.song?.youtubeVideoId || rawProj.youtubeVideoId || '',
             youtubeUrl: rawProj.song?.youtubeUrl || rawProj.youtubeUrl || '',
             spotifyTrackId: rawProj.song?.spotifyTrackId || rawProj.spotifyTrackId || '',
@@ -2236,6 +2240,8 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
               rawProj.song?.instrumentalYoutubeUrl || rawProj.instrumentalYoutubeUrl || '',
             instrumentalAudioFileName:
               rawProj.song?.instrumentalAudioFileName || rawProj.instrumentalAudioFileName || '',
+            instrumentalAudioFilePath:
+              rawProj.song?.instrumentalAudioFilePath || rawProj.instrumentalAudioFilePath || '',
             instrumentalOffsetSec:
               typeof rawProj.song?.instrumentalOffsetSec === 'number'
                 ? rawProj.song.instrumentalOffsetSec
@@ -2641,6 +2647,7 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
                     ? `https://www.youtube.com/watch?v=${nativeSong.instrumentalYoutubeVideoId}`
                     : ''),
                 instrumentalAudioFileName: nativeSong.instrumentalAudioFileName || '',
+                instrumentalAudioFilePath: nativeSong.instrumentalAudioFilePath || '',
                 instrumentalOffsetSec:
                   typeof nativeSong.instrumentalOffsetSec === 'number'
                     ? nativeSong.instrumentalOffsetSec
@@ -2960,6 +2967,7 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
           instrumentalYoutubeVideoId: nativeSong.instrumentalYoutubeVideoId || '',
           instrumentalYoutubeUrl: instUrlResolved,
           instrumentalAudioFileName: nativeSong.instrumentalAudioFileName || '',
+          instrumentalAudioFilePath: nativeSong.instrumentalAudioFilePath || '',
           instrumentalOffsetSec:
             typeof nativeSong.instrumentalOffsetSec === 'number'
               ? nativeSong.instrumentalOffsetSec
@@ -3447,6 +3455,10 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
         project.song.duration = duration;
       }
       project.song.audioFileName = file.name;
+      const resolvedLocalPath = getLocalFilePath(file);
+      if (resolvedLocalPath) {
+        project.song.audioFilePath = resolvedLocalPath;
+      }
       if (project.song) {
         project.song.lyricFormat = lyricFormat;
         project.song.translationLanguage =
@@ -5374,10 +5386,12 @@ export const TranscribeModal: React.FC<TranscribeModalProps> = ({
       />
 
       {showAiConfigModal && (
-        <AiConfigModal
-          isOpen={showAiConfigModal}
-          onClose={() => setShowAiConfigModal(false)}
-        />
+        <Suspense fallback={null}>
+          <AiConfigModal
+            isOpen={showAiConfigModal}
+            onClose={() => setShowAiConfigModal(false)}
+          />
+        </Suspense>
       )}
     </div>
   );

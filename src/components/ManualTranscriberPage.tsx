@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo, forwardRef, useImperativeHandle } from 'react';
+import React, { Suspense, useState, useRef, useEffect, useMemo, forwardRef, useImperativeHandle } from 'react';
 import { InstrumentalSceneMarker, KaraokeProject, KaraokeLine, KaraokeWord } from '../types/karaoke';
 import {
   Sliders,
@@ -92,13 +92,21 @@ import {
   fetchHelloProWikiColors,
 } from '../utils/wikiColorAutoSync';
 import { TRANSLATION_LANGUAGES } from '../types/karaoke';
-import { ManualTranslationModal } from './ManualTranslationModal';
-import { TranscribeModal } from './TranscribeModal';
-import { YouTubeTranscriptModal } from './YouTubeTranscriptModal';
+const ManualTranslationModal = React.lazy(() =>
+  import('./ManualTranslationModal').then((m) => ({ default: m.ManualTranslationModal }))
+);
+const TranscribeModal = React.lazy(() =>
+  import('./TranscribeModal').then((m) => ({ default: m.TranscribeModal }))
+);
+const YouTubeTranscriptModal = React.lazy(() =>
+  import('./YouTubeTranscriptModal').then((m) => ({ default: m.YouTubeTranscriptModal }))
+);
 import { YouTubeMiniPlayer, YouTubeMiniPlayerHandle } from './YouTubeMiniPlayer';
 import { InlineEditableTime } from './InlineEditableTime';
 import { FuriganaZoomPreview } from './FuriganaZoomPreview';
 import { tryBrowserGtxTranslateMissing } from '../utils/clientTranslateFallback';
+import { getLocalFilePath } from '../utils/desktopFilePath';
+import type { MissingAudioPromptInfo } from './MissingAudioModal';
 
 interface ManualTranscriberPageProps {
   onTranscriptionSuccess: (
@@ -109,12 +117,39 @@ interface ManualTranscriberPageProps {
   onBackToStudio: (prebuiltSnapshot?: { project: KaraokeProject; audioFile?: File }) => void;
   onOpenInstrumentalTab?: () => void;
   onResetApp?: (options?: { keepTranscribeModalOpen?: boolean }) => void;
+  onMissingAudioDetected?: (info: MissingAudioPromptInfo) => void;
+  onCheckProjectInstrumentalAudio?: (info: {
+    projectFileName: string;
+    songId?: string;
+    songTitle?: string;
+    artist?: string;
+    expectedFileName?: string;
+    expectedLocation?: string;
+    instrumentalYoutubeVideoId?: string;
+    instrumentalYoutubeUrl?: string;
+  }) => void;
+  onMediaLoadError?: (detail: { kind: 'audio' | 'youtube'; errorCode?: number }) => void;
   initialAudioFile?: File | null;
   initialAudioUrl?: string | null;
   initialSongTitle?: string;
   initialArtist?: string;
   currentProject?: KaraokeProject;
   testerEditNonce?: number;
+}
+
+export interface MainMediaAttachmentPatch {
+  audioFile?: File | null;
+  audioUrl?: string;
+  audioFileName?: string;
+  audioFilePath?: string;
+  youtubeVideoId?: string;
+  youtubeUrl?: string;
+  spotifyTrackId?: string;
+  spotifyUrl?: string;
+  spotifyCoverUrl?: string;
+  duration?: number;
+  title?: string;
+  artist?: string;
 }
 
 export interface ManualTranscriberPageHandle {
@@ -129,6 +164,7 @@ export interface ManualTranscriberPageHandle {
     spotifyUrl: string;
     spotifyCoverUrl: string;
   };
+  attachMainMediaSource: (media: MainMediaAttachmentPatch) => void;
   pausePlayback: () => void;
   closeModals: () => void;
   getCurrentTime: () => number;
@@ -155,6 +191,9 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
   onBackToStudio,
   onOpenInstrumentalTab,
   onResetApp,
+  onMissingAudioDetected,
+  onCheckProjectInstrumentalAudio,
+  onMediaLoadError,
   initialAudioFile = null,
   initialAudioUrl = null,
   initialSongTitle = '',
@@ -179,6 +218,9 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
   const [instrumentalAudioFileName, setInstrumentalAudioFileName] = useState<string>(
     currentProject?.song?.instrumentalAudioFileName || ''
   );
+  const [instrumentalAudioFilePath, setInstrumentalAudioFilePath] = useState<string>(
+    currentProject?.song?.instrumentalAudioFilePath || ''
+  );
   const [instrumentalOffsetSec, setInstrumentalOffsetSec] = useState<number>(
     typeof currentProject?.song?.instrumentalOffsetSec === 'number'
       ? currentProject.song.instrumentalOffsetSec
@@ -201,6 +243,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
       : []
   );
   const [loadedAudioFileName, setLoadedAudioFileName] = useState<string>(currentProject?.song?.audioFileName || '');
+  const [loadedAudioFilePath, setLoadedAudioFilePath] = useState<string>(currentProject?.song?.audioFilePath || '');
   const [audioDuration, setAudioDuration] = useState<number>(180);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const currentTimeRef = useRef<number>(0);
@@ -350,6 +393,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
       if (song.title) setSongTitle(song.title);
       if (song.artist) setArtist(song.artist);
       setLoadedAudioFileName(song.audioFileName || '');
+      setLoadedAudioFilePath(song.audioFilePath || '');
       if (song.lyricFormat === 'romaji' || song.lyricFormat === 'nihongo') {
         setLyricFormat(song.lyricFormat as 'romaji' | 'nihongo');
       }
@@ -366,6 +410,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
         setInstrumentalYoutubeVideoId('');
         setInstrumentalYoutubeUrl('');
         setInstrumentalAudioFileName(song.instrumentalAudioFileName || '');
+        setInstrumentalAudioFilePath(song.instrumentalAudioFilePath || '');
         setInstrumentalOffsetSec(
           typeof song.instrumentalOffsetSec === 'number' ? song.instrumentalOffsetSec : 0
         );
@@ -396,6 +441,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
               : '')
         );
         setInstrumentalAudioFileName(song.instrumentalAudioFileName || '');
+        setInstrumentalAudioFilePath(song.instrumentalAudioFilePath || '');
         setInstrumentalOffsetSec(
           typeof song.instrumentalOffsetSec === 'number' ? song.instrumentalOffsetSec : 0
         );
@@ -1303,6 +1349,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
             : '')
       );
       setInstrumentalAudioFileName(song.instrumentalAudioFileName || '');
+      setInstrumentalAudioFilePath(song.instrumentalAudioFilePath || '');
       setInstrumentalOffsetSec(
         typeof song.instrumentalOffsetSec === 'number' ? song.instrumentalOffsetSec : 0
       );
@@ -1435,6 +1482,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
             : '')
       );
       setInstrumentalAudioFileName(song.instrumentalAudioFileName || '');
+      setInstrumentalAudioFilePath(song.instrumentalAudioFilePath || '');
       setInstrumentalOffsetSec(
         typeof song.instrumentalOffsetSec === 'number' ? song.instrumentalOffsetSec : 0
       );
@@ -1510,6 +1558,8 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
       setSpotifyUrl('');
       setSpotifyCoverUrl('');
       setAudioFile(uploadedAudioFile);
+      setLoadedAudioFileName(uploadedAudioFile.name);
+      setLoadedAudioFilePath(getLocalFilePath(uploadedAudioFile) || transcribedProject.song?.audioFilePath || '');
       const url = URL.createObjectURL(uploadedAudioFile);
       setAudioUrl(url);
     }
@@ -1804,6 +1854,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
     setInstrumentalTrimEndSec(undefined);
     setInstrumentalSceneMarkers([]);
     setLoadedAudioFileName('');
+    setLoadedAudioFilePath('');
     setSongSourceYtInput('');
     setSongSourceYtMeta(null);
     setSongSourceYtError(null);
@@ -3058,6 +3109,8 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
       setSpotifyUrl('');
       setSpotifyCoverUrl('');
       setAudioFile(f);
+      setLoadedAudioFileName(f.name);
+      setLoadedAudioFilePath(getLocalFilePath(f));
       const url = URL.createObjectURL(f);
       setAudioUrl(url);
 
@@ -4159,7 +4212,8 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
       artist: artist || '',
       lyricFormat,
       rawLyricsText: rawLyricsText || lyricLines.map((l) => l.text).join('\n'),
-      audioFileName: audioFile?.name || '',
+      audioFileName: audioFile?.name || loadedAudioFileName || '',
+      audioFilePath: getLocalFilePath(audioFile) || loadedAudioFilePath || '',
       audioDuration: duration,
       markerA,
       markerB,
@@ -4171,7 +4225,8 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
         title: songTitle || (audioFile ? audioFile.name.replace(/\.[^/.]+$/, '') : 'Karaoke Project'),
         artist: artist || 'Unknown Artist',
         audioUrl: audioFile ? URL.createObjectURL(audioFile) : audioUrl || '',
-        audioFileName: audioFile?.name || '',
+        audioFileName: audioFile?.name || loadedAudioFileName || '',
+        audioFilePath: getLocalFilePath(audioFile) || loadedAudioFilePath || '',
         youtubeVideoId: youtubeVideoId || undefined,
         youtubeUrl: youtubeUrl || undefined,
         spotifyTrackId: spotifyTrackId || undefined,
@@ -4180,6 +4235,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
         instrumentalYoutubeVideoId: instrumentalYoutubeVideoId || undefined,
         instrumentalYoutubeUrl: instrumentalYoutubeUrl || undefined,
         instrumentalAudioFileName: instrumentalAudioFileName || undefined,
+        instrumentalAudioFilePath: instrumentalAudioFilePath || undefined,
         instrumentalOffsetSec: (instrumentalYoutubeVideoId || instrumentalAudioFileName)
           ? Number((instrumentalOffsetSec || 0).toFixed(2))
           : undefined,
@@ -4273,6 +4329,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
             }
             if (!hasActiveOfflineAudio) {
               setLoadedAudioFileName(parsed.song?.audioFileName || parsed.audioFileName || file.name);
+              setLoadedAudioFilePath(parsed.song?.audioFilePath || parsed.audioFilePath || '');
             }
             const ytIdJson =
               hasActiveOfflineAudio || hasActiveLinkSource
@@ -4302,6 +4359,8 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
               parsed.instrumentalYoutubeUrl ||
               (instIdJson ? `https://www.youtube.com/watch?v=${instIdJson}` : '');
             const instFileJson = parsed.song?.instrumentalAudioFileName || parsed.instrumentalAudioFileName || '';
+            const instFilePathJson =
+              parsed.song?.instrumentalAudioFilePath || parsed.instrumentalAudioFilePath || '';
             const instOffsetJson =
               typeof parsed.song?.instrumentalOffsetSec === 'number'
                 ? parsed.song.instrumentalOffsetSec
@@ -4335,6 +4394,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
             setInstrumentalYoutubeVideoId(instIdJson);
             setInstrumentalYoutubeUrl(instUrlJson);
             setInstrumentalAudioFileName(instFileJson);
+            setInstrumentalAudioFilePath(instFilePathJson);
             setInstrumentalOffsetSec(instOffsetJson);
             setInstrumentalTrimStartSec(instTrimStartJson);
             setInstrumentalTrimEndSec(instTrimEndJson);
@@ -4354,6 +4414,41 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
               setActiveLineId(parsed.lyricLines[0].id);
             }
             setIsLoadLyricsLocked(true);
+            if (!hasActiveOfflineAudio && !hasActiveLinkSource && !ytIdJson && !spIdJson) {
+              onMissingAudioDetected?.({
+                targetRole: 'main',
+                projectFileName: file.name,
+                songTitle: parsed.songTitle || file.name.replace(/\.[^/.]+$/, ''),
+                artist: parsed.artist || '',
+                expectedFileName: parsed.song?.audioFileName || parsed.audioFileName || '',
+                expectedLocation:
+                  parsed.song?.audioFilePath ||
+                  parsed.audioFilePath ||
+                  (typeof parsed.song?.audioUrl === 'string' ? parsed.song.audioUrl : ''),
+                reason: 'missing-local-file',
+              });
+            }
+            if ((instFileJson || instFilePathJson) && !instIdJson) {
+              onCheckProjectInstrumentalAudio?.({
+                projectFileName: file.name,
+                songId: parsed.song?.id,
+                songTitle: parsed.songTitle || file.name.replace(/\.[^/.]+$/, ''),
+                artist: parsed.artist || '',
+                expectedFileName: instFileJson,
+                expectedLocation: instFilePathJson,
+                instrumentalYoutubeVideoId: instIdJson,
+                instrumentalYoutubeUrl: instUrlJson,
+              });
+            } else if (instIdJson) {
+              onCheckProjectInstrumentalAudio?.({
+                projectFileName: file.name,
+                songId: parsed.song?.id,
+                songTitle: parsed.songTitle || file.name.replace(/\.[^/.]+$/, ''),
+                artist: parsed.artist || '',
+                instrumentalYoutubeVideoId: instIdJson,
+                instrumentalYoutubeUrl: instUrlJson,
+              });
+            }
             notify(
               hasActiveOfflineAudio
                 ? `Project loaded (${parsed.lyricLines.length} lines) — kept active offline audio & ignored JSON YouTube link`
@@ -4371,6 +4466,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
             if (song.artist) setArtist(song.artist);
             if (!hasActiveOfflineAudio) {
               setLoadedAudioFileName(song.audioFileName || file.name);
+              setLoadedAudioFilePath(song.audioFilePath || parsed.audioFilePath || '');
             }
             if (!hasActiveOfflineAudio && !hasActiveLinkSource) {
               setYoutubeVideoId(song.youtubeVideoId || '');
@@ -4387,6 +4483,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
                   : '')
             );
             setInstrumentalAudioFileName(song.instrumentalAudioFileName || '');
+            setInstrumentalAudioFilePath(song.instrumentalAudioFilePath || parsed.instrumentalAudioFilePath || '');
             setInstrumentalOffsetSec(
               typeof song.instrumentalOffsetSec === 'number' ? song.instrumentalOffsetSec : 0
             );
@@ -4470,6 +4567,41 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
             };
             onTranscriptionSuccess(cleanedProject, audioFile || undefined);
             setIsLoadLyricsLocked(true);
+            if (
+              !hasActiveOfflineAudio &&
+              !hasActiveLinkSource &&
+              !cleanedProject.song.audioUrl &&
+              !cleanedProject.song.youtubeVideoId &&
+              !cleanedProject.song.spotifyTrackId
+            ) {
+              onMissingAudioDetected?.({
+                targetRole: 'main',
+                projectFileName: file.name,
+                songTitle: cleanedProject.song.title,
+                artist: cleanedProject.song.artist,
+                expectedFileName: song.audioFileName || '',
+                expectedLocation:
+                  song.audioFilePath ||
+                  parsed.audioFilePath ||
+                  (typeof song.audioUrl === 'string' ? song.audioUrl : ''),
+                reason: 'missing-local-file',
+              });
+            }
+            const instFileJsonB = song.instrumentalAudioFileName || parsed.instrumentalAudioFileName || '';
+            const instFilePathJsonB =
+              song.instrumentalAudioFilePath || parsed.instrumentalAudioFilePath || '';
+            if (instFileJsonB || instFilePathJsonB || song.instrumentalYoutubeVideoId) {
+              onCheckProjectInstrumentalAudio?.({
+                projectFileName: file.name,
+                songId: cleanedProject.song.id,
+                songTitle: cleanedProject.song.title,
+                artist: cleanedProject.song.artist,
+                expectedFileName: instFileJsonB,
+                expectedLocation: instFilePathJsonB,
+                instrumentalYoutubeVideoId: song.instrumentalYoutubeVideoId || '',
+                instrumentalYoutubeUrl: song.instrumentalYoutubeUrl || '',
+              });
+            }
             notify(
               hasActiveOfflineAudio
                 ? `Project loaded (${loadedLines.length} lines) — kept active offline audio & ignored JSON YouTube link`
@@ -4528,10 +4660,22 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
           setInstrumentalYoutubeVideoId('');
           setInstrumentalYoutubeUrl('');
           setInstrumentalAudioFileName('');
+          setInstrumentalAudioFilePath('');
           setInstrumentalOffsetSec(0);
           const thirdPartyLoadKey = `tp_${Date.now()}_${file.name}`;
           lastLoadedProjectKeyRef.current = thirdPartyLoadKey;
           setIsLoadLyricsLocked(true);
+          if (!audioFile && !audioUrl) {
+            onMissingAudioDetected?.({
+              targetRole: 'main',
+              projectFileName: file.name,
+              songTitle: importedProject.song.title,
+              artist: importedProject.song.artist,
+              expectedFileName: '',
+              expectedLocation: '',
+              reason: 'transcript-no-audio',
+            });
+          }
           notify(
             `${result.formatLabel} loaded (${loadedLines.length} lines)! Checking Hello! Project Wiki for member colors...`
           );
@@ -4665,7 +4809,8 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
         title: resolvedTitle,
         artist: resolvedArtist,
         audioUrl: audioUrl || (audioFile ? URL.createObjectURL(audioFile) : ''),
-        audioFileName: audioFile?.name || currentProject?.song?.audioFileName || '',
+        audioFileName: audioFile?.name || loadedAudioFileName || currentProject?.song?.audioFileName || '',
+        audioFilePath: getLocalFilePath(audioFile) || loadedAudioFilePath || currentProject?.song?.audioFilePath || '',
         youtubeVideoId: youtubeVideoId || undefined,
         youtubeUrl: youtubeUrl || undefined,
         spotifyTrackId: spotifyTrackId || undefined,
@@ -4674,6 +4819,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
         instrumentalYoutubeVideoId: instrumentalYoutubeVideoId || undefined,
         instrumentalYoutubeUrl: instrumentalYoutubeUrl || undefined,
         instrumentalAudioFileName: instrumentalAudioFileName || undefined,
+        instrumentalAudioFilePath: instrumentalAudioFilePath || undefined,
         instrumentalOffsetSec: (instrumentalYoutubeVideoId || instrumentalAudioFileName)
           ? Number((instrumentalOffsetSec || 0).toFixed(2))
           : undefined,
@@ -4730,6 +4876,68 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
       spotifyUrl,
       spotifyCoverUrl,
     }),
+    attachMainMediaSource: (media: MainMediaAttachmentPatch) => {
+      playRangeTargetRef.current = null;
+      if (loopTimeoutRef.current) clearTimeout(loopTimeoutRef.current);
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.currentTime = 0;
+      }
+      if (ytPlayerRef.current) {
+        ytPlayerRef.current.pause();
+      }
+      setIsPlaying(false);
+      setCurrentTime(0);
+
+      if (media.audioFile) {
+        setYoutubeVideoId('');
+        setYoutubeUrl('');
+        setSpotifyTrackId('');
+        setSpotifyUrl('');
+        setSpotifyCoverUrl('');
+        setAudioFile(media.audioFile);
+        setLoadedAudioFileName(media.audioFileName || media.audioFile.name);
+        setLoadedAudioFilePath(
+          media.audioFilePath || getLocalFilePath(media.audioFile) || ''
+        );
+        setAudioUrl(media.audioUrl || URL.createObjectURL(media.audioFile));
+      } else if (media.youtubeVideoId || media.spotifyTrackId) {
+        setAudioFile(null);
+        setAudioUrl(media.audioUrl || '');
+        setLoadedAudioFileName(media.audioFileName || '');
+        setLoadedAudioFilePath('');
+        setYoutubeVideoId(media.youtubeVideoId || '');
+        setYoutubeUrl(
+          media.youtubeUrl ||
+            (media.youtubeVideoId ? `https://www.youtube.com/watch?v=${media.youtubeVideoId}` : '')
+        );
+        setSpotifyTrackId(media.spotifyTrackId || '');
+        setSpotifyUrl(media.spotifyUrl || '');
+        setSpotifyCoverUrl(media.spotifyCoverUrl || '');
+        setPeaks(generateSyntheticPeaks(300));
+      } else if (media.audioUrl) {
+        setAudioFile(null);
+        setYoutubeVideoId('');
+        setYoutubeUrl('');
+        setSpotifyTrackId('');
+        setSpotifyUrl('');
+        setSpotifyCoverUrl('');
+        setAudioUrl(media.audioUrl);
+        setLoadedAudioFileName(media.audioFileName || '');
+        setLoadedAudioFilePath(media.audioFilePath || '');
+        setPeaks(generateSyntheticPeaks(300));
+      }
+
+      if (typeof media.duration === 'number' && media.duration > 0) {
+        setAudioDuration(media.duration);
+      }
+      if (media.title && !songTitle.trim()) {
+        setSongTitle(media.title);
+      }
+      if (media.artist && !artist.trim()) {
+        setArtist(media.artist);
+      }
+    },
     pausePlayback: () => {
       playRangeTargetRef.current = null;
       if (loopTimeoutRef.current) clearTimeout(loopTimeoutRef.current);
@@ -4790,6 +4998,7 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
           : '')
     );
     setInstrumentalAudioFileName(song.instrumentalAudioFileName || '');
+    setInstrumentalAudioFilePath(song.instrumentalAudioFilePath || '');
     setInstrumentalOffsetSec(
       typeof song.instrumentalOffsetSec === 'number' ? song.instrumentalOffsetSec : 0
     );
@@ -5483,6 +5692,11 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
             playRangeTargetRef.current = null;
             setIsPlaying(false);
           }}
+          onError={() => {
+            setIsPlaying(false);
+            playRangeTargetRef.current = null;
+            onMediaLoadError?.({ kind: 'audio' });
+          }}
         />
       )}
 
@@ -6083,6 +6297,11 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
                   onEnded={() => {
                     playRangeTargetRef.current = null;
                     setIsPlaying(false);
+                  }}
+                  onError={(code) => {
+                    playRangeTargetRef.current = null;
+                    setIsPlaying(false);
+                    onMediaLoadError?.({ kind: 'youtube', errorCode: code });
                   }}
                   className="w-full aspect-video"
                 />
@@ -7644,81 +7863,93 @@ export const ManualTranscriberPage = React.memo(forwardRef<ManualTranscriberPage
       )}
 
       {/* Manual Translation Modal Popup */}
-      <ManualTranslationModal
-        isOpen={isManualTranslateOpen}
-        onClose={() => setIsManualTranslateOpen(false)}
-        lines={lyricLines.map(
-          (l) =>
-            ({
-              id: l.id,
-              text: l.text,
-              romanization: l.romanization,
-              japaneseText: l.japaneseText,
-              furigana: l.furigana || l.ruby,
-              translation: l.translation || '',
-              startTime: l.startTime || 0,
-              endTime: l.endTime || 0,
-              words: l.words || [],
-            } as KaraokeLine)
-        )}
-        onApplyTranslations={handleApplyManualTranslations}
-        currentLanguage={selectedLanguage}
-        getBaseEnglishForLine={getBaseEnglishForLine}
-      />
+      {isManualTranslateOpen && (
+        <Suspense fallback={null}>
+          <ManualTranslationModal
+            isOpen={isManualTranslateOpen}
+            onClose={() => setIsManualTranslateOpen(false)}
+            lines={lyricLines.map(
+              (l) =>
+                ({
+                  id: l.id,
+                  text: l.text,
+                  romanization: l.romanization,
+                  japaneseText: l.japaneseText,
+                  furigana: l.furigana || l.ruby,
+                  translation: l.translation || '',
+                  startTime: l.startTime || 0,
+                  endTime: l.endTime || 0,
+                  words: l.words || [],
+                } as KaraokeLine)
+            )}
+            onApplyTranslations={handleApplyManualTranslations}
+            currentLanguage={selectedLanguage}
+            getBaseEnglishForLine={getBaseEnglishForLine}
+          />
+        </Suspense>
+      )}
 
       {/* Transcribe Song Modal */}
-      <TranscribeModal
-        isOpen={isAITranscribeModalOpen}
-        onClose={() => setIsAITranscribeModalOpen(false)}
-        defaultLyricFormat={lyricFormat}
-        onTranscriptionSuccess={handleAITranscriptionSuccess}
-        isExternalSongLocked={
-          isSongSourceLocked ||
-          (isLoadLyricsLocked && lyricLines.some((l) => l.startTime !== null && l.endTime !== null))
-        }
-        externalSongSummary={{
-          title: songTitle,
-          artist,
-          fileName: audioFile?.name || loadedAudioFileName || currentProject?.song?.audioFileName || '',
-          youtubeUrl: youtubeUrl || (youtubeVideoId ? `https://www.youtube.com/watch?v=${youtubeVideoId}` : ''),
-          spotifyUrl,
-          coverUrl: spotifyCoverUrl,
-          duration: audioDuration,
-          lyricFormat,
-          lines: lyricLines.map((l) => ({
-            id: l.id,
-            text: l.text,
-            romanization: l.romanization || '',
-            japaneseText: l.japaneseText || '',
-            furigana: l.furigana || l.ruby || '',
-            translation: l.translation || '',
-            startTime: typeof l.startTime === 'number' ? l.startTime : 0,
-            endTime: typeof l.endTime === 'number' ? l.endTime : 0,
-            leadInDuration: 1.8,
-            words: (l.words || []).map((w) => ({
-              id: w.id,
-              text: w.text,
-              romanization: w.romanization || '',
-              japaneseText: w.japaneseText || '',
-              ruby: w.ruby || w.furigana || '',
-              furigana: w.furigana || w.ruby || '',
-              translation: w.translation || '',
-              startTime: w.startTime,
-              endTime: w.endTime,
-              color: w.color,
-            })),
-          })),
-        }}
-        onResetAll={() => handleFullCleanReset(true)}
-      />
+      {isAITranscribeModalOpen && (
+        <Suspense fallback={null}>
+          <TranscribeModal
+            isOpen={isAITranscribeModalOpen}
+            onClose={() => setIsAITranscribeModalOpen(false)}
+            defaultLyricFormat={lyricFormat}
+            onTranscriptionSuccess={handleAITranscriptionSuccess}
+            isExternalSongLocked={
+              isSongSourceLocked ||
+              (isLoadLyricsLocked && lyricLines.some((l) => l.startTime !== null && l.endTime !== null))
+            }
+            externalSongSummary={{
+              title: songTitle,
+              artist,
+              fileName: audioFile?.name || loadedAudioFileName || currentProject?.song?.audioFileName || '',
+              youtubeUrl: youtubeUrl || (youtubeVideoId ? `https://www.youtube.com/watch?v=${youtubeVideoId}` : ''),
+              spotifyUrl,
+              coverUrl: spotifyCoverUrl,
+              duration: audioDuration,
+              lyricFormat,
+              lines: lyricLines.map((l) => ({
+                id: l.id,
+                text: l.text,
+                romanization: l.romanization || '',
+                japaneseText: l.japaneseText || '',
+                furigana: l.furigana || l.ruby || '',
+                translation: l.translation || '',
+                startTime: typeof l.startTime === 'number' ? l.startTime : 0,
+                endTime: typeof l.endTime === 'number' ? l.endTime : 0,
+                leadInDuration: 1.8,
+                words: (l.words || []).map((w) => ({
+                  id: w.id,
+                  text: w.text,
+                  romanization: w.romanization || '',
+                  japaneseText: w.japaneseText || '',
+                  ruby: w.ruby || w.furigana || '',
+                  furigana: w.furigana || w.ruby || '',
+                  translation: w.translation || '',
+                  startTime: w.startTime,
+                  endTime: w.endTime,
+                  color: w.color,
+                })),
+              })),
+            }}
+            onResetAll={() => handleFullCleanReset(true)}
+          />
+        </Suspense>
+      )}
 
       {/* Load from YouTube Transcript Modal */}
-      <YouTubeTranscriptModal
-        isOpen={isYouTubeModalOpen}
-        onClose={() => setIsYouTubeModalOpen(false)}
-        defaultLyricFormat={lyricFormat}
-        onTranscriptLoaded={handleYouTubeTranscriptLoaded}
-      />
+      {isYouTubeModalOpen && (
+        <Suspense fallback={null}>
+          <YouTubeTranscriptModal
+            isOpen={isYouTubeModalOpen}
+            onClose={() => setIsYouTubeModalOpen(false)}
+            defaultLyricFormat={lyricFormat}
+            onTranscriptLoaded={handleYouTubeTranscriptLoaded}
+          />
+        </Suspense>
+      )}
 
       {/* Choose Song Source Popup Modal */}
       {isSongSourceModalOpen && (

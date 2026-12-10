@@ -1,4 +1,7 @@
+import crypto from 'crypto';
+import * as wanakana from 'wanakana';
 import { GoogleGenAI } from '@google/genai';
+import { estimateVocalMoraCount } from './offlineJapaneseTranslator';
 
 export type AiProviderId = 'gemini' | 'groq' | 'openrouter' | 'openai' | 'custom' | 'whisper';
 
@@ -326,11 +329,55 @@ async function callOpenAiCompatibleChat(params: {
   return sanitizeJsonResponseText(textContent);
 }
 
-interface WhisperVerboseResult {
+export interface WhisperVerboseResult {
   text: string;
   duration?: number;
   segments: Array<{ start: number; end: number; text: string }>;
   words: Array<{ word: string; start: number; end: number }>;
+}
+
+const HTTP_WHISPER_CACHE_TTL_MS = 10 * 60 * 1000;
+const httpWhisperCache = new Map<string, { ts: number; data: WhisperVerboseResult }>();
+const inFlightHttpWhisper = new Map<string, Promise<WhisperVerboseResult>>();
+
+function extractWhisperHintsFromPrompt(
+  promptText: string,
+  systemInstruction?: string
+): { promptHint: string; languageHint: string } {
+  const raw = String(promptText || '');
+  const numbered = Array.from(raw.matchAll(/^\[\d+\]\s+(.+)$/gm)).map((m) => m[1].trim());
+
+  let sampleLyrics = '';
+  if (numbered.length > 0) {
+    sampleLyrics = numbered.slice(0, 6).join(', ');
+  } else {
+    const titleMatch = raw.match(/for\s+"([^"]+)"/i);
+    if (titleMatch && titleMatch[1] && titleMatch[1].toLowerCase() !== 'song') {
+      sampleLyrics = titleMatch[1].trim();
+    }
+  }
+
+  const combinedText = `${raw}\n${systemInstruction || ''}`;
+  const hasJapaneseChars = /[\u3040-\u30ff\u4e00-\u9faf]/.test(sampleLyrics || raw);
+  const hintsRomajiOrJapanese =
+    /Japanese|Romaji|Hepburn|Kanji|Kana/i.test(combinedText) ||
+    numbered.some((line) => /\b(wa|wo|ga|no|ni|kara|made|kimi|boku|watashi|ai|koi|suk[iy]|da|yo|ne|na|tte|shite)\b/i.test(line));
+
+  let languageHint = 'auto';
+  if (hasJapaneseChars || hintsRomajiOrJapanese) {
+    languageHint = 'ja';
+  } else if (
+    numbered.length >= 2 &&
+    numbered.every((l) => /^[\x00-\x7F]+$/.test(l)) &&
+    /\b(the|and|you|love|my|this|with|for|that|what|when)\b/i.test(sampleLyrics)
+  ) {
+    languageHint = 'en';
+  }
+
+  return {
+    promptHint: sampleLyrics.slice(0, 180),
+    languageHint,
+  };
 }
 
 async function callWhisperTranscription(params: {
@@ -341,91 +388,126 @@ async function callWhisperTranscription(params: {
   audioBase64: string;
   mimeType: string;
   promptHint?: string;
+  languageHint?: string;
 }): Promise<WhisperVerboseResult> {
   const cleanB64 = params.audioBase64.replace(/^data:[^;]+;base64,/, '');
   const audioBuf = Buffer.from(cleanB64, 'base64');
-  const ext = getAudioFormatExtension(params.mimeType);
+  const langArg =
+    params.languageHint && /^[a-z]{2,4}$/i.test(params.languageHint.trim()) && params.languageHint !== 'auto'
+      ? params.languageHint.trim().toLowerCase()
+      : '';
+  const hash = crypto.createHash('sha1').update(audioBuf).digest('hex');
+  const cacheKey = `${hash}::${params.baseUrl}::${params.whisperModel}::${langArg || 'auto'}`;
 
-  const form = new FormData();
-  const blob = new Blob([audioBuf], { type: params.mimeType || 'audio/mp3' });
-  form.append('file', blob, `audio.${ext}`);
-  form.append('model', params.whisperModel);
-  form.append('response_format', 'verbose_json');
-  form.append('timestamp_granularities[]', 'segment');
-  form.append('timestamp_granularities[]', 'word');
-  if (params.promptHint && params.promptHint.trim()) {
-    form.append('prompt', params.promptHint.trim().slice(0, 420));
+  const cached = httpWhisperCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts <= HTTP_WHISPER_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const existing = inFlightHttpWhisper.get(cacheKey);
+  if (existing) {
+    return await existing;
   }
 
-  const headers: Record<string, string> = {};
-  if (params.apiKey && params.apiKey !== 'local-ai') {
-    headers.Authorization = `Bearer ${params.apiKey}`;
-  }
+  const job = (async (): Promise<WhisperVerboseResult> => {
+    const ext = getAudioFormatExtension(params.mimeType);
 
-  const res = await fetch(`${params.baseUrl}/audio/transcriptions`, {
-    method: 'POST',
-    headers,
-    body: form,
-    signal: AbortSignal.timeout(55000),
-  });
+    const form = new FormData();
+    const blob = new Blob([audioBuf], { type: params.mimeType || 'audio/mp3' });
+    form.append('file', blob, `audio.${ext}`);
+    form.append('model', params.whisperModel);
+    form.append('response_format', 'verbose_json');
+    form.append('timestamp_granularities[]', 'segment');
+    form.append('timestamp_granularities[]', 'word');
+    if (langArg) {
+      form.append('language', langArg);
+    }
+    if (params.promptHint && params.promptHint.trim()) {
+      form.append('prompt', params.promptHint.trim().slice(0, 180));
+    }
 
-  const rawText = await res.text();
-  let json: any = null;
-  try {
-    json = JSON.parse(rawText);
-  } catch {
-    json = null;
-  }
+    const headers: Record<string, string> = {};
+    if (params.apiKey && params.apiKey !== 'local-ai') {
+      headers.Authorization = `Bearer ${params.apiKey}`;
+    }
 
-  if (!res.ok) {
-    const errDetail = json?.error?.message || json?.message || rawText.slice(0, 220) || `HTTP ${res.status}`;
-    const err: any = new Error(`${params.provider.toUpperCase()} Whisper error (${res.status}): ${errDetail}`);
-    err.status = res.status;
-    throw err;
-  }
-
-  const segments: Array<{ start: number; end: number; text: string }> = Array.isArray(json?.segments)
-    ? json.segments
-        .filter((s: any) => typeof s?.start === 'number' && typeof s?.end === 'number' && String(s?.text || '').trim())
-        .map((s: any) => ({
-          start: Number(Number(s.start).toFixed(2)),
-          end: Number(Math.max(Number(s.start) + 0.2, Number(s.end)).toFixed(2)),
-          text: String(s.text || '').trim(),
-        }))
-    : [];
-
-  const words: Array<{ word: string; start: number; end: number }> = Array.isArray(json?.words)
-    ? json.words
-        .filter((w: any) => typeof w?.start === 'number' && typeof w?.end === 'number' && String(w?.word || '').trim())
-        .map((w: any) => ({
-          word: String(w.word || '').trim(),
-          start: Number(Number(w.start).toFixed(2)),
-          end: Number(Math.max(Number(w.start) + 0.04, Number(w.end)).toFixed(2)),
-        }))
-    : [];
-
-  if (segments.length === 0 && typeof json?.text === 'string' && json.text.trim()) {
-    const dur = typeof json.duration === 'number' && json.duration > 0 ? json.duration : 120;
-    const rawPieces = json.text
-      .split(/[\n。!?]+/)
-      .map((s: string) => s.trim())
-      .filter(Boolean);
-    const step = dur / Math.max(1, rawPieces.length);
-    rawPieces.forEach((txt: string, idx: number) => {
-      segments.push({
-        start: Number((idx * step).toFixed(2)),
-        end: Number(Math.max(idx * step + 0.4, (idx + 1) * step - 0.1).toFixed(2)),
-        text: txt,
-      });
+    const res = await fetch(`${params.baseUrl}/audio/transcriptions`, {
+      method: 'POST',
+      headers,
+      body: form,
+      ...(params.provider === 'whisper' ? {} : { signal: AbortSignal.timeout(120000) }),
     });
-  }
 
-  return {
-    text: String(json?.text || ''),
-    duration: typeof json?.duration === 'number' ? json.duration : undefined,
-    segments,
-    words,
-  };
+    const rawText = await res.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(rawText);
+    } catch {
+      json = null;
+    }
+
+    if (!res.ok) {
+      const errDetail = json?.error?.message || json?.message || rawText.slice(0, 220) || `HTTP ${res.status}`;
+      const err: any = new Error(`${params.provider.toUpperCase()} Whisper error (${res.status}): ${errDetail}`);
+      err.status = res.status;
+      throw err;
+    }
+
+    const segments: Array<{ start: number; end: number; text: string }> = Array.isArray(json?.segments)
+      ? json.segments
+          .filter((s: any) => typeof s?.start === 'number' && typeof s?.end === 'number' && String(s?.text || '').trim())
+          .map((s: any) => ({
+            start: Number(Number(s.start).toFixed(2)),
+            end: Number(Math.max(Number(s.start) + 0.2, Number(s.end)).toFixed(2)),
+            text: String(s.text || '').trim(),
+          }))
+      : [];
+
+    const words: Array<{ word: string; start: number; end: number }> = Array.isArray(json?.words)
+      ? json.words
+          .filter((w: any) => typeof w?.start === 'number' && typeof w?.end === 'number' && String(w?.word || '').trim())
+          .map((w: any) => ({
+            word: String(w.word || '').trim(),
+            start: Number(Number(w.start).toFixed(2)),
+            end: Number(Math.max(Number(w.start) + 0.04, Number(w.end)).toFixed(2)),
+          }))
+      : [];
+
+    if (segments.length === 0 && typeof json?.text === 'string' && json.text.trim()) {
+      const dur = typeof json.duration === 'number' && json.duration > 0 ? json.duration : 120;
+      const rawPieces = json.text
+        .split(/[\n。!?]+/)
+        .map((s: string) => s.trim())
+        .filter(Boolean);
+      const step = dur / Math.max(1, rawPieces.length);
+      rawPieces.forEach((txt: string, idx: number) => {
+        segments.push({
+          start: Number((idx * step).toFixed(2)),
+          end: Number(Math.max(idx * step + 0.4, (idx + 1) * step - 0.1).toFixed(2)),
+          text: txt,
+        });
+      });
+    }
+
+    const result: WhisperVerboseResult = {
+      text: String(json?.text || ''),
+      duration: typeof json?.duration === 'number' ? json.duration : undefined,
+      segments,
+      words,
+    };
+    if (httpWhisperCache.size >= 6) {
+      const oldest = httpWhisperCache.keys().next().value;
+      if (oldest) httpWhisperCache.delete(oldest);
+    }
+    httpWhisperCache.set(cacheKey, { ts: Date.now(), data: result });
+    return result;
+  })();
+
+  inFlightHttpWhisper.set(cacheKey, job);
+  try {
+    return await job;
+  } finally {
+    inFlightHttpWhisper.delete(cacheKey);
+  }
 }
 
 function projectWhisperWordsOntoPass2Chunk(
@@ -442,44 +524,94 @@ function projectWhisperWordsOntoPass2Chunk(
   }
   if (!Array.isArray(chunkItems) || chunkItems.length === 0) return null;
 
-  const isLocalClip = /0\.\.[\d.]+s\)/.test(promptText.slice(0, jsonStart));
-  const out = chunkItems.map((item) => {
+  const out = chunkItems.map((item, itemIdx) => {
     const wordsArr = Array.isArray(item.w) && item.w.length > 0 ? item.w : ['a'];
     const baseS = Number(item.s) || 0;
     const baseE = Math.max(baseS + 0.25, Number(item.e) || baseS + 2);
+    const nextItemS = itemIdx + 1 < chunkItems.length ? Number(chunkItems[itemIdx + 1].s) : Infinity;
 
-    // Find Whisper words inside this line's time window when timings align
-    const matchedWords = !isLocalClip
-      ? whisper.words.filter((w) => w.end >= baseS - 0.45 && w.start <= baseE + 0.45)
-      : whisper.words;
+    // Match Whisper words strictly inside this line's time window (works for both full-song cached and clip-local audio)
+    const matchedWords = whisper.words.filter((w) => w.end >= baseS - 0.5 && w.start <= baseE + 0.5);
 
-    const lineS =
-      matchedWords.length > 0 && !isLocalClip
-        ? Number(Math.min(baseS + 0.6, Math.max(Math.max(0, baseS - 0.8), matchedWords[0].start)).toFixed(2))
+    let lineS =
+      matchedWords.length > 0
+        ? Number(Math.min(baseS + 0.8, Math.max(Math.max(0, baseS - 1.1), matchedWords[0].start)).toFixed(2))
         : Number(baseS.toFixed(2));
-    const lineE =
-      matchedWords.length > 0 && !isLocalClip
+    let lineE =
+      matchedWords.length > 0
         ? Number(
             Math.max(
-              lineS + 0.2,
-              Math.min(baseE + 0.8, matchedWords[matchedWords.length - 1].end)
+              lineS + 0.25,
+              Math.min(baseE + 1.1, matchedWords[matchedWords.length - 1].end)
             ).toFixed(2)
           )
         : Number(baseE.toFixed(2));
 
-    const totalUnits = wordsArr.reduce((acc, w) => acc + Math.max(1, w.length), 0);
-    const span = Math.max(0.15, lineE - lineS);
+    if (Number.isFinite(nextItemS) && lineE > nextItemS - 0.04 && nextItemS > lineS + 0.25) {
+      lineE = Number(Math.max(lineS + 0.2, nextItemS - 0.04).toFixed(2));
+    }
+
+    const totalMoraUnits = wordsArr.reduce((acc, w) => acc + Math.max(1, estimateVocalMoraCount(w)), 0);
     const ws: number[] = [];
     const we: number[] = [];
-    let cursor = lineS;
-    wordsArr.forEach((w, idx) => {
-      const frac = Math.max(1, w.length) / Math.max(1, totalUnits);
-      const dur = idx === wordsArr.length - 1 ? Math.max(0.05, lineE - cursor) : Math.max(0.05, span * frac);
-      ws.push(Number(cursor.toFixed(2)));
-      const endT = idx === wordsArr.length - 1 ? lineE : Math.min(lineE, cursor + dur);
-      we.push(Number(Math.max(cursor + 0.04, endT).toFixed(2)));
-      cursor = endT;
-    });
+
+    if (matchedWords.length >= 2) {
+      // Interpolate target words monotonically across actual Whisper word checkpoints to keep real vocal rhythm & holds
+      const wWeights = matchedWords.map((mw) => Math.max(1, estimateVocalMoraCount(mw.word)));
+      const wTotal = wWeights.reduce((a, b) => a + b, 0) || matchedWords.length;
+      const wCheckpoints: Array<{ f0: number; f1: number; start: number; end: number }> = [];
+      let wAcc = 0;
+      for (let k = 0; k < matchedWords.length; k++) {
+        const f0 = wAcc / wTotal;
+        wAcc += wWeights[k];
+        const f1 = wAcc / wTotal;
+        wCheckpoints.push({
+          f0,
+          f1,
+          start: Math.max(lineS, Math.min(lineE, matchedWords[k].start)),
+          end: Math.max(lineS, Math.min(lineE, matchedWords[k].end)),
+        });
+      }
+
+      const mapFrac = (f: number): number => {
+        const cl = Math.max(0, Math.min(1, f));
+        for (const cp of wCheckpoints) {
+          if (cl <= cp.f1 + 1e-6) {
+            const loc = Math.max(1e-6, cp.f1 - cp.f0);
+            return cp.start + Math.max(0, Math.min(1, (cl - cp.f0) / loc)) * Math.max(0.04, cp.end - cp.start);
+          }
+        }
+        return lineE;
+      };
+
+      let accTarget = 0;
+      let prevEnd = lineS;
+      wordsArr.forEach((w, idx) => {
+        const f0 = accTarget / Math.max(1, totalMoraUnits);
+        accTarget += Math.max(1, estimateVocalMoraCount(w));
+        const f1 = accTarget / Math.max(1, totalMoraUnits);
+
+        let wS = idx === 0 ? lineS : Math.max(prevEnd, mapFrac(f0));
+        let wE = idx === wordsArr.length - 1 ? lineE : Math.max(wS + 0.05, mapFrac(f1));
+        if (wE > lineE) wE = lineE;
+        if (wS >= wE) wS = Math.max(lineS, wE - 0.04);
+
+        ws.push(Number(wS.toFixed(2)));
+        we.push(Number(Math.max(wS + 0.04, wE).toFixed(2)));
+        prevEnd = wE;
+      });
+    } else {
+      const span = Math.max(0.15, lineE - lineS);
+      let cursor = lineS;
+      wordsArr.forEach((w, idx) => {
+        const frac = Math.max(1, estimateVocalMoraCount(w)) / Math.max(1, totalMoraUnits);
+        const dur = idx === wordsArr.length - 1 ? Math.max(0.05, lineE - cursor) : Math.max(0.05, span * frac);
+        ws.push(Number(cursor.toFixed(2)));
+        const endT = idx === wordsArr.length - 1 ? lineE : Math.min(lineE, cursor + dur);
+        we.push(Number(Math.max(cursor + 0.04, endT).toFixed(2)));
+        cursor = endT;
+      });
+    }
 
     return {
       i: item.i,
@@ -493,6 +625,447 @@ function projectWhisperWordsOntoPass2Chunk(
   return JSON.stringify(out);
 }
 
+function splitLongWhisperSegmentsByPauses(
+  segments: Array<{ start: number; end: number; text: string }>,
+  words: Array<{ word: string; start: number; end: number }>
+): Array<{ start: number; end: number; text: string; words: Array<{ word: string; start: number; end: number }> }> {
+  const result: Array<{ start: number; end: number; text: string; words: Array<{ word: string; start: number; end: number }> }> = [];
+
+  for (const seg of segments) {
+    const segWords = words.filter((w) => w.end >= seg.start - 0.08 && w.start <= seg.end + 0.08);
+    const segDur = seg.end - seg.start;
+    if ((segDur <= 4.6 && seg.text.length <= 34) || segWords.length < 4) {
+      result.push({
+        start: seg.start,
+        end: seg.end,
+        text: seg.text,
+        words: segWords,
+      });
+      continue;
+    }
+
+    // Split at internal word gaps >= 0.28s when both sides keep >= 0.7s or >= 2 words
+    const groups: Array<Array<{ word: string; start: number; end: number }>> = [];
+    let currentGroup: Array<{ word: string; start: number; end: number }> = [segWords[0]];
+    for (let k = 1; k < segWords.length; k++) {
+      const prevW = segWords[k - 1];
+      const curW = segWords[k];
+      const gap = curW.start - prevW.end;
+      const curSpan = prevW.end - currentGroup[0].start;
+      if (gap >= 0.28 && currentGroup.length >= 2 && curSpan >= 0.65) {
+        groups.push(currentGroup);
+        currentGroup = [curW];
+      } else {
+        currentGroup.push(curW);
+      }
+    }
+    if (currentGroup.length > 0) groups.push(currentGroup);
+
+    if (groups.length <= 1) {
+      result.push({ start: seg.start, end: seg.end, text: seg.text, words: segWords });
+    } else {
+      for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+        const g = groups[gIdx];
+        const gStart = gIdx === 0 ? Math.min(seg.start, g[0].start) : g[0].start;
+        const gEnd = gIdx === groups.length - 1 ? Math.max(seg.end, g[g.length - 1].end) : g[g.length - 1].end;
+        const gText = g.map((w) => w.word).join(/[\u3040-\u30ff\u4e00-\u9faf]/.test(seg.text) ? '' : ' ').trim() || seg.text;
+        result.push({
+          start: Number(gStart.toFixed(2)),
+          end: Number(Math.max(gStart + 0.18, gEnd).toFixed(2)),
+          text: gText,
+          words: g,
+        });
+      }
+    }
+  }
+
+  return result;
+}
+
+function normalizeCompactForAlign(text: string): string {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[\s()\[\]{}<>「」『』【】.,!?'"`・…—–\-~〜♪♫★☆、。\u3000]+/g, '');
+}
+
+function normalizePhoneticForAlign(text: string): string {
+  const rom = /[\u3040-\u309f\u30a0-\u30ff]/.test(text)
+    ? wanakana.toRomaji(text)
+    : text;
+  return normalizeCompactForAlign(rom)
+    .replace(/ou|oo|oh/g, 'o')
+    .replace(/uu/g, 'u')
+    .replace(/ei|ee/g, 'e')
+    .replace(/aa/g, 'a')
+    .replace(/ii/g, 'i')
+    .replace(/wo/g, 'o')
+    .replace(/du/g, 'zu')
+    .replace(/di/g, 'ji')
+    .replace(/shi/g, 'si')
+    .replace(/chi/g, 'ti')
+    .replace(/tsu/g, 'tu')
+    .replace(/fu/g, 'hu')
+    .replace(/nm/g, 'mm')
+    .replace(/([a-z])\1+/g, '$1');
+}
+
+function diceBigramSim(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return a === b ? 1 : 0;
+  const counts = new Map<string, number>();
+  for (let i = 0; i < a.length - 1; i++) {
+    const bg = a.slice(i, i + 2);
+    counts.set(bg, (counts.get(bg) || 0) + 1);
+  }
+  let hits = 0;
+  for (let i = 0; i < b.length - 1; i++) {
+    const bg = b.slice(i, i + 2);
+    const c = counts.get(bg) || 0;
+    if (c > 0) {
+      hits++;
+      counts.set(bg, c - 1);
+    }
+  }
+  return (2 * hits) / (a.length - 1 + (b.length - 1));
+}
+
+export async function alignReferenceLinesToWhisperSegments(
+  lineInputs: Array<{ i: number; t: string }>,
+  whisper: WhisperVerboseResult,
+  romanizeText?: (text: string) => Promise<string> | string
+): Promise<Array<{ i: number; startTime: number; endTime: number; words?: Array<{ word: string; start: number; end: number }> }>> {
+  const N = lineInputs.length;
+  const phrases = splitLongWhisperSegmentsByPauses(whisper.segments, whisper.words);
+  const M = phrases.length;
+  if (N === 0 || M === 0) return [];
+
+  const toForms = async (raw: string) => {
+    const hasJp = /[\u3040-\u30ff\u4e00-\u9faf]/.test(raw);
+    let rom = '';
+    if (hasJp) {
+      if (romanizeText) {
+        try {
+          rom = String(await romanizeText(raw) || '');
+        } catch {
+          rom = '';
+        }
+      }
+      if (!rom || /[\u4e00-\u9faf]/.test(rom)) {
+        rom = wanakana.toRomaji(raw);
+      }
+    }
+    const baseForPhon = rom || raw;
+    return {
+      compact: normalizeCompactForAlign(raw),
+      romanizedCompact: normalizeCompactForAlign(rom || raw),
+      phonetic: normalizePhoneticForAlign(baseForPhon),
+    };
+  };
+
+  const refForms = await Promise.all(lineInputs.map((l) => toForms(l.t)));
+  const segForms = await Promise.all(phrases.map((p) => toForms(p.text)));
+
+  const simRefToSeg = (rStart: number, rCount: number, sStart: number, sCount: number): number => {
+    const rCompact = refForms.slice(rStart, rStart + rCount).map((f) => f.compact).join('');
+    const rRom = refForms.slice(rStart, rStart + rCount).map((f) => f.romanizedCompact).join('');
+    const rPhon = refForms.slice(rStart, rStart + rCount).map((f) => f.phonetic).join('');
+
+    const sCompact = segForms.slice(sStart, sStart + sCount).map((f) => f.compact).join('');
+    const sRom = segForms.slice(sStart, sStart + sCount).map((f) => f.romanizedCompact).join('');
+    const sPhon = segForms.slice(sStart, sStart + sCount).map((f) => f.phonetic).join('');
+
+    return Math.max(
+      diceBigramSim(rCompact, sCompact),
+      diceBigramSim(rRom, sRom),
+      diceBigramSim(rPhon, sPhon)
+    );
+  };
+
+  const simMatrix: number[][] = Array.from({ length: N }, (_, i) =>
+    Array.from({ length: M }, (_, j) => simRefToSeg(i, 1, j, 1))
+  );
+
+  // Monotonic DP supporting 1:1, 2:1 (merged Whisper phrase), 1:2, 1:3, and skips
+  const NEG_INF = -1e9;
+  const cols = M + 1;
+  const dp = new Float64Array((N + 1) * cols).fill(NEG_INF);
+  const bt = new Uint8Array((N + 1) * cols);
+  dp[0] = 0;
+
+  for (let i = 0; i <= N; i++) {
+    for (let j = 0; j <= M; j++) {
+      const cur = dp[i * cols + j];
+      if (cur <= NEG_INF / 2) continue;
+      const posPenalty = Math.abs(i / Math.max(1, N) - j / Math.max(1, M)) * 0.14;
+
+      // 1:1
+      if (i < N && j < M) {
+        const s = simMatrix[i][j];
+        const reward = s >= 0.24 ? s * 2.3 : s * 0.7 - 0.12;
+        const nv = cur + reward - posPenalty;
+        const nextIdx = (i + 1) * cols + (j + 1);
+        if (nv > dp[nextIdx]) {
+          dp[nextIdx] = nv;
+          bt[nextIdx] = 1;
+        }
+      }
+
+      // 2:1 (1 long Whisper phrase covers 2 ref lines)
+      if (i + 1 < N && j < M) {
+        const comb = simRefToSeg(i, 2, j, 1);
+        if (comb >= 0.28) {
+          const nv = cur + comb * 2.7 - 0.1 - posPenalty;
+          const nextIdx = (i + 2) * cols + (j + 1);
+          if (nv > dp[nextIdx]) {
+            dp[nextIdx] = nv;
+            bt[nextIdx] = 2;
+          }
+        }
+      }
+
+      // 1:2 (1 ref line split across 2 Whisper phrases within 4.0s gap)
+      if (i < N && j + 1 < M && phrases[j + 1].start - phrases[j].end <= 4.0) {
+        const comb = simRefToSeg(i, 1, j, 2);
+        if (comb >= 0.28) {
+          const nv = cur + comb * 2.7 - 0.1 - posPenalty;
+          const nextIdx = (i + 1) * cols + (j + 2);
+          if (nv > dp[nextIdx]) {
+            dp[nextIdx] = nv;
+            bt[nextIdx] = 3;
+          }
+        }
+      }
+
+      // 1:3 (1 ref line split across 3 short Whisper phrases)
+      if (
+        i < N &&
+        j + 2 < M &&
+        phrases[j + 1].start - phrases[j].end <= 2.5 &&
+        phrases[j + 2].start - phrases[j + 1].end <= 2.5
+      ) {
+        const comb = simRefToSeg(i, 1, j, 3);
+        if (comb >= 0.34) {
+          const nv = cur + comb * 2.9 - 0.15 - posPenalty;
+          const nextIdx = (i + 1) * cols + (j + 3);
+          if (nv > dp[nextIdx]) {
+            dp[nextIdx] = nv;
+            bt[nextIdx] = 6;
+          }
+        }
+      }
+
+      // Skip ref line i
+      if (i < N) {
+        const nextIdx = (i + 1) * cols + j;
+        if (cur - 0.22 > dp[nextIdx]) {
+          dp[nextIdx] = cur - 0.22;
+          bt[nextIdx] = 4;
+        }
+      }
+
+      // Skip Whisper phrase j (instrumental vocalization / intro talk / hallucination)
+      if (j < M) {
+        const nextIdx = i * cols + (j + 1);
+        if (cur - 0.16 > dp[nextIdx]) {
+          dp[nextIdx] = cur - 0.16;
+          bt[nextIdx] = 5;
+        }
+      }
+    }
+  }
+
+  const assigned: Array<{ startTime: number; endTime: number; words?: Array<{ word: string; start: number; end: number }> } | null> =
+    new Array(N).fill(null);
+  let ci = N;
+  let cj = M;
+  let anchorHits = 0;
+
+  while (ci > 0 || cj > 0) {
+    const op = bt[ci * cols + cj];
+    if (op === 1 && ci > 0 && cj > 0) {
+      const s = simMatrix[ci - 1][cj - 1];
+      const ph = phrases[cj - 1];
+      if (s >= 0.2) {
+        assigned[ci - 1] = { startTime: ph.start, endTime: ph.end, words: ph.words };
+        anchorHits++;
+      }
+      ci -= 1;
+      cj -= 1;
+    } else if (op === 2 && ci >= 2 && cj > 0) {
+      const ph = phrases[cj - 1];
+      const m1 = Math.max(1, estimateVocalMoraCount(lineInputs[ci - 2].t));
+      const m2 = Math.max(1, estimateVocalMoraCount(lineInputs[ci - 1].t));
+      const span = Math.max(0.45, ph.end - ph.start);
+      let splitT = ph.start + (m1 / (m1 + m2)) * span;
+
+      // Prefer an actual word gap near the mora split point when available
+      if (ph.words.length >= 2) {
+        let bestGapScore = Infinity;
+        for (let k = 1; k < ph.words.length; k++) {
+          const midGap = (ph.words[k - 1].end + ph.words[k].start) / 2;
+          const dist = Math.abs(midGap - splitT);
+          const gapWidth = Math.max(0, ph.words[k].start - ph.words[k - 1].end);
+          const score = dist - gapWidth * 2.0;
+          if (midGap > ph.start + 0.15 && midGap < ph.end - 0.15 && score < bestGapScore) {
+            bestGapScore = score;
+            splitT = midGap;
+          }
+        }
+      }
+
+      assigned[ci - 2] = {
+        startTime: ph.start,
+        endTime: Number(Math.max(ph.start + 0.2, splitT - 0.03).toFixed(2)),
+      };
+      assigned[ci - 1] = {
+        startTime: Number(Math.min(ph.end - 0.2, splitT + 0.02).toFixed(2)),
+        endTime: ph.end,
+      };
+      anchorHits += 2;
+      ci -= 2;
+      cj -= 1;
+    } else if (op === 3 && ci > 0 && cj >= 2) {
+      const p1 = phrases[cj - 2];
+      const p2 = phrases[cj - 1];
+      assigned[ci - 1] = {
+        startTime: p1.start,
+        endTime: Math.max(p1.start + 0.25, p2.end),
+        words: [...p1.words, ...p2.words],
+      };
+      anchorHits++;
+      ci -= 1;
+      cj -= 2;
+    } else if (op === 6 && ci > 0 && cj >= 3) {
+      const p1 = phrases[cj - 3];
+      const p2 = phrases[cj - 2];
+      const p3 = phrases[cj - 1];
+      assigned[ci - 1] = {
+        startTime: p1.start,
+        endTime: Math.max(p1.start + 0.3, p3.end),
+        words: [...p1.words, ...p2.words, ...p3.words],
+      };
+      anchorHits++;
+      ci -= 1;
+      cj -= 3;
+    } else if (op === 4 && ci > 0) {
+      ci -= 1;
+    } else if (op === 5 && cj > 0) {
+      cj -= 1;
+    } else {
+      break;
+    }
+  }
+
+  // Helper to project ref lines [from..to] monotonically across active Whisper phrase intervals instead of flat silence
+  const mapLinesOverVocalIntervals = (
+    indices: number[],
+    intervals: Array<{ start: number; end: number }>,
+    fallbackStart: number,
+    fallbackEnd: number
+  ) => {
+    if (indices.length === 0) return;
+    const active = intervals.filter((iv) => iv.end > iv.start + 0.08);
+    const sourceIntervals =
+      active.length > 0
+        ? active
+        : [{ start: fallbackStart, end: Math.max(fallbackStart + 0.4 * indices.length, fallbackEnd) }];
+
+    const totalVocalSec = sourceIntervals.reduce((acc, iv) => acc + (iv.end - iv.start), 0) || 1;
+    const checkpoints: Array<{ f0: number; f1: number; start: number; end: number }> = [];
+    let accSec = 0;
+    for (const iv of sourceIntervals) {
+      const dur = iv.end - iv.start;
+      const f0 = accSec / totalVocalSec;
+      accSec += dur;
+      const f1 = accSec / totalVocalSec;
+      checkpoints.push({ f0, f1, start: iv.start, end: iv.end });
+    }
+
+    const mapFrac = (f: number): number => {
+      const cl = Math.max(0, Math.min(1, f));
+      for (const cp of checkpoints) {
+        if (cl <= cp.f1 + 1e-6) {
+          const loc = Math.max(1e-6, cp.f1 - cp.f0);
+          return cp.start + Math.max(0, Math.min(1, (cl - cp.f0) / loc)) * (cp.end - cp.start);
+        }
+      }
+      return checkpoints[checkpoints.length - 1].end;
+    };
+
+    const weights = indices.map((idx) => Math.max(2, estimateVocalMoraCount(lineInputs[idx].t)));
+    const totalW = weights.reduce((a, b) => a + b, 0) || indices.length;
+    let accW = 0;
+    let prevE = fallbackStart;
+    indices.forEach((idx, pos) => {
+      const f0 = accW / totalW;
+      accW += weights[pos];
+      const f1 = accW / totalW;
+      let sT = Number(mapFrac(f0).toFixed(2));
+      let eT = Number(mapFrac(f1).toFixed(2));
+      if (pos > 0 && sT < prevE + 0.03) sT = Number((prevE + 0.03).toFixed(2));
+      const maxBelievable = sT + Math.max(4.5, Math.min(9.5, weights[pos] * 0.42 + 1.8));
+      eT = Number(Math.max(sT + 0.3, Math.min(eT, maxBelievable)).toFixed(2));
+      if (eT > fallbackEnd && fallbackEnd > sT + 0.2) eT = Number(fallbackEnd.toFixed(2));
+      assigned[idx] = { startTime: sT, endTime: Math.max(Number((sT + 0.25).toFixed(2)), eT) };
+      prevE = assigned[idx]!.endTime;
+    });
+  };
+
+  if (anchorHits < Math.max(2, Math.floor(N * 0.16))) {
+    // Low text match fallback: STILL align strictly across Whisper's active vocal intervals (preserves intros & instrumental solos!)
+    const allIndices = lineInputs.map((_, idx) => idx);
+    mapLinesOverVocalIntervals(
+      allIndices,
+      phrases.map((p) => ({ start: p.start, end: p.end })),
+      phrases[0].start,
+      phrases[M - 1].end
+    );
+  } else {
+    // Interpolate unmatched runs between matched DP anchors using Whisper's unconsumed vocal phrases in that bracket
+    let i = 0;
+    while (i < N) {
+      if (assigned[i]) {
+        i++;
+        continue;
+      }
+      const runStart = i;
+      while (i < N && !assigned[i]) i++;
+      const runEnd = i - 1;
+
+      const leftAnchorEnd = runStart > 0 && assigned[runStart - 1] ? assigned[runStart - 1]!.endTime + 0.04 : phrases[0].start;
+      const rightAnchorStart =
+        runEnd + 1 < N && assigned[runEnd + 1]
+          ? Math.max(leftAnchorEnd + 0.35 * (runEnd - runStart + 1), assigned[runEnd + 1]!.startTime - 0.04)
+          : phrases[M - 1].end;
+
+      const bracketPhrases = phrases
+        .filter((p) => p.end > leftAnchorEnd + 0.05 && p.start < rightAnchorStart - 0.05)
+        .map((p) => ({
+          start: Math.max(leftAnchorEnd, p.start),
+          end: Math.min(rightAnchorStart, p.end),
+        }))
+        .filter((iv) => iv.end > iv.start + 0.12);
+
+      const indices: number[] = [];
+      for (let k = runStart; k <= runEnd; k++) indices.push(k);
+      mapLinesOverVocalIntervals(indices, bracketPhrases, leftAnchorEnd, rightAnchorStart);
+    }
+  }
+
+  return lineInputs.map((l, idx) => {
+    const slot = assigned[idx];
+    const startTime = slot ? Number(Math.max(0, slot.startTime).toFixed(2)) : 0;
+    const endTime = slot ? Number(Math.max(startTime + 0.25, slot.endTime).toFixed(2)) : startTime + 2.0;
+    return {
+      i: l.i,
+      startTime,
+      endTime,
+      ...(slot?.words && slot.words.length > 0 ? { words: slot.words } : {}),
+    };
+  });
+}
+
 async function alignNumberedLinesWithWhisper(params: {
   provider: AiProviderId;
   baseUrl: string;
@@ -501,6 +1074,7 @@ async function alignNumberedLinesWithWhisper(params: {
   promptText: string;
   whisper: WhisperVerboseResult;
   outputRootType: 'OBJECT' | 'ARRAY';
+  romanizeText?: (text: string) => Promise<string> | string;
 }): Promise<string> {
   const numberedMatches = Array.from(params.promptText.matchAll(/^\[(\d+)\]\s+(.+)$/gm));
   let lineInputs: Array<{ i: number; t: string }> = numberedMatches.map((m) => ({
@@ -555,38 +1129,46 @@ ${JSON.stringify(lineInputs)}`;
           return llmAligned;
         }
       } catch {
-        // Fall back to proportional Whisper span mapping below
+        // Fall back to deterministic phonetic DP alignment below
       }
     }
 
-    const minT = params.whisper.segments[0].start;
-    const maxT = params.whisper.segments[params.whisper.segments.length - 1].end;
-    const span = Math.max(4, maxT - minT);
-    const step = span / Math.max(1, lineInputs.length);
+    const dpAligned = await alignReferenceLinesToWhisperSegments(lineInputs, params.whisper, params.romanizeText);
     if (isShortKeys) {
       return JSON.stringify(
-        lineInputs.map((l, idx) => ({
-          i: l.i,
-          s: Number((minT + idx * step).toFixed(2)),
-          e: Number((minT + (idx + 1) * step - 0.1).toFixed(2)),
+        dpAligned.map((r) => ({
+          i: r.i,
+          s: r.startTime,
+          e: r.endTime,
         }))
       );
     }
     return JSON.stringify({
-      lines: lineInputs.map((l, idx) => ({
-        i: l.i,
-        startTime: Number((minT + idx * step).toFixed(2)),
-        endTime: Number((minT + (idx + 1) * step - 0.1).toFixed(2)),
+      lines: dpAligned.map((r) => ({
+        i: r.i,
+        startTime: r.startTime,
+        endTime: r.endTime,
       })),
     });
   }
 
+  // Raw transcription (no reference lyrics): split overly long segments cleanly at word pauses & attach word timings
+  const cleanPhrases = splitLongWhisperSegmentsByPauses(params.whisper.segments, params.whisper.words);
   return JSON.stringify({
     duration: params.whisper.duration,
-    lines: params.whisper.segments.map((s) => ({
-      text: s.text,
-      startTime: s.start,
-      endTime: s.end,
+    lines: cleanPhrases.map((p) => ({
+      text: p.text,
+      startTime: p.start,
+      endTime: p.end,
+      ...(p.words.length > 0
+        ? {
+            words: p.words.map((w) => ({
+              text: w.word,
+              startTime: w.start,
+              endTime: w.end,
+            })),
+          }
+        : {}),
     })),
   });
 }
@@ -596,12 +1178,14 @@ export type LocalWhisperCliRunner = (params: {
   mimeType: string;
   model: string;
   promptHint?: string;
+  languageHint?: string;
 }) => Promise<WhisperVerboseResult>;
 
 async function generateWithAlternativeProvider(
   provider: AiProviderId,
   params: GenerateContentLikeParams,
-  localWhisperCliRunner?: LocalWhisperCliRunner
+  localWhisperCliRunner?: LocalWhisperCliRunner,
+  romanizeText?: (text: string) => Promise<string> | string
 ): Promise<GenerateContentLikeResult> {
   const cfg = getProviderConfig(provider);
   const parts = normalizeGeminiContentsParts(params.contents);
@@ -651,6 +1235,11 @@ async function generateWithAlternativeProvider(
       throw new Error(`Provider ${provider} does not support Whisper audio transcription.`);
     }
 
+    const { promptHint, languageHint } = extractWhisperHintsFromPrompt(
+      textPrompt,
+      params.config?.systemInstruction
+    );
+
     const whisper =
       provider === 'whisper' && cfg.baseUrl === 'local://whisper-cli'
         ? await (async () => {
@@ -661,7 +1250,8 @@ async function generateWithAlternativeProvider(
               audioBase64: inlineAudio.inlineData!.data,
               mimeType: inlineAudio.inlineData!.mimeType,
               model: cfg.whisperModel!,
-              promptHint: textPrompt.slice(0, 350),
+              promptHint,
+              languageHint,
             });
           })()
         : await callWhisperTranscription({
@@ -671,7 +1261,8 @@ async function generateWithAlternativeProvider(
             whisperModel: cfg.whisperModel,
             audioBase64: inlineAudio.inlineData.data,
             mimeType: inlineAudio.inlineData.mimeType,
-            promptHint: textPrompt.slice(0, 350),
+            promptHint,
+            languageHint,
           });
 
     // Determine exact output format expected by the caller
@@ -694,6 +1285,7 @@ async function generateWithAlternativeProvider(
       promptText: textPrompt,
       whisper,
       outputRootType: schemaTopType === 'ARRAY' ? 'ARRAY' : 'OBJECT',
+      romanizeText,
     });
     return { text: alignedText, providerUsed: provider };
   }
@@ -725,7 +1317,8 @@ async function generateWithAlternativeProvider(
 
 export function createMultiProviderAiClient(
   onReloadEnv: () => void,
-  localWhisperCliRunner?: LocalWhisperCliRunner
+  localWhisperCliRunner?: LocalWhisperCliRunner,
+  romanizeText?: (text: string) => Promise<string> | string
 ) {
   let cachedGeminiKey = '';
   let cachedGeminiInstance: GoogleGenAI | null = null;
@@ -774,7 +1367,7 @@ export function createMultiProviderAiClient(
               const res = await getGeminiClient(geminiKey).models.generateContent(params as any);
               return { text: res.text || '', providerUsed: 'gemini' };
             }
-            return await generateWithAlternativeProvider(provider, params, localWhisperCliRunner);
+            return await generateWithAlternativeProvider(provider, params, localWhisperCliRunner, romanizeText);
           } catch (err: any) {
             lastErr = err;
             console.warn(`AI provider (${provider}) failed, trying next available provider if any:`, err?.message || err);

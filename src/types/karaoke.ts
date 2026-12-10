@@ -46,11 +46,13 @@ export interface SongMetadata {
   artist: string;
   audioUrl: string;
   audioFileName: string;
+  audioFilePath?: string;
   youtubeVideoId?: string;
   youtubeUrl?: string;
   instrumentalYoutubeVideoId?: string;
   instrumentalYoutubeUrl?: string;
   instrumentalAudioFileName?: string;
+  instrumentalAudioFilePath?: string;
   instrumentalOffsetSec?: number;
   instrumentalTrimStartSec?: number;
   instrumentalTrimEndSec?: number;

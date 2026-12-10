@@ -21,17 +21,17 @@ function ensureAndResolvePortableEnv(portableDir) {
   const candidateEnvPath = path.join(portableDir, '.env');
   if (!fs.existsSync(candidateEnvPath)) {
     const starterEnvContent = [
-      '# Konfigurasi AI Opsional (cukup isi SALAH SATU key di bawah ini untuk mengaktifkan Transcribe AI & AI Translate).',
-      '# File .env ini berada tepat di sebelah file .exe portable Anda dan bisa diedit dengan Notepad kapan saja.',
-      '# Jika dibiarkan kosong semua, aplikasi tetap bisa dipakai manual / No-AI (Wiki, LRCLIB, caption YouTube, import .LRC/.VTT).',
+      '# Optional AI Configuration (fill in any ONE key below to enable AI Transcribe & AI Translate).',
+      '# This .env file sits next to the portable .exe and can be edited with Notepad anytime.',
+      '# If left blank, the app still works in Manual / No-AI mode (Wiki, LRCLIB, YouTube captions, .LRC/.VTT import).',
       '',
-      '# Pilihan provider utama: auto | gemini | groq | openrouter | openai | custom | whisper',
+      '# Primary provider: auto | gemini | groq | openrouter | openai | custom | whisper',
       'AI_PROVIDER="auto"',
       '',
       '# 1. Google Gemini (https://aistudio.google.com/apikey)',
       'GEMINI_API_KEY=""',
       '',
-      '# 2. Groq - Ada tier gratis untuk Whisper + Llama (https://console.groq.com/keys)',
+      '# 2. Groq - Free tier available for Whisper + Llama (https://console.groq.com/keys)',
       'GROQ_API_KEY=""',
       '',
       '# 3. OpenRouter (https://openrouter.ai/keys)',
@@ -40,12 +40,12 @@ function ensureAndResolvePortableEnv(portableDir) {
       '# 4. OpenAI (https://platform.openai.com/api-keys)',
       'OPENAI_API_KEY=""',
       '',
-      '# 5. AI Lokal / Custom OpenAI-compatible (misal Ollama: http://127.0.0.1:11434/v1)',
+      '# 5. Local AI / Custom OpenAI-compatible (e.g. Ollama: http://127.0.0.1:11434/v1)',
       'CUSTOM_AI_BASE_URL=""',
       'CUSTOM_AI_API_KEY=""',
       'CUSTOM_AI_MODEL=""',
       '',
-      '# 6. Offline Whisper Server (misal faster-whisper-server / Speaches: http://127.0.0.1:8000/v1)',
+      '# 6. Offline Whisper Server (e.g. faster-whisper-server / Speaches: http://127.0.0.1:8000/v1)',
       'LOCAL_WHISPER_BASE_URL=""',
       'LOCAL_WHISPER_MODEL="Systran/faster-whisper-small"',
       '',
@@ -130,30 +130,24 @@ async function bootApp() {
     process.env.FFMPEG_PATH = ffmpegBinaryPath;
   }
 
-  const freePort = await findAvailablePort([3000, 3456, 4321, 5179, 8300]);
-  process.env.PORT = String(freePort);
-
-  const serverEntry = path.resolve(__dirname, '..', 'dist-electron', 'server.mjs');
-  const serverModule = await import(pathToFileURL(serverEntry).href);
-  const started = await serverModule.startServer(freePort);
-  serverInstance = started.server;
-
-  const appUrl = `http://127.0.0.1:${started.port}`;
   const windowIcon = fs.existsSync(path.join(__dirname, 'icon.png'))
     ? path.join(__dirname, 'icon.png')
     : undefined;
 
+  // Create and display window immediately with dark splash while backend server boots in parallel
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 1024,
     minHeight: 700,
+    show: false,
     backgroundColor: '#09090b',
     autoHideMenuBar: true,
     icon: windowIcon,
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      preload: path.join(__dirname, 'preload.cjs'),
     },
   });
 
@@ -165,10 +159,32 @@ async function bootApp() {
     return { action: 'deny' };
   });
 
-  mainWindow.loadURL(appUrl);
+  const bootSplashHtml =
+    '<!doctype html><html><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#09090b;color:#a1a1aa;font-family:system-ui,-apple-system,sans-serif;font-size:12px;letter-spacing:.04em;"><div style="display:flex;flex-direction:column;align-items:center;gap:12px;"><div style="width:28px;height:28px;border-radius:9999px;border:2.5px solid #27272a;border-top-color:#ec4899;animation:s .75s linear infinite;"></div><span>cokelyrics sync · starting studio...</span></div><style>@keyframes s{to{transform:rotate(360deg)}}</style></body></html>';
+  mainWindow.once('ready-to-show', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+    }
+  });
+  mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(bootSplashHtml)}`);
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
+
+  const serverEntry = path.resolve(__dirname, '..', 'dist-electron', 'server.mjs');
+  const [freePort, serverModule] = await Promise.all([
+    findAvailablePort([3000, 3456, 4321, 5179, 8300]),
+    import(pathToFileURL(serverEntry).href),
+  ]);
+  process.env.PORT = String(freePort);
+
+  const started = await serverModule.startServer(freePort);
+  serverInstance = started.server;
+
+  const appUrl = `http://127.0.0.1:${started.port}`;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    await mainWindow.loadURL(appUrl);
+  }
 }
 
 app.whenReady().then(() => {
