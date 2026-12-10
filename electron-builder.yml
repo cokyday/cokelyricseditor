@@ -56,9 +56,8 @@ extraResources:
 win:
   icon: electron/icon.png
   signAndEditExecutable: false
+  artifactName: cokelyrics sync-song transcriber portable-x64.${ext}
   target:
-    - target: portable
+    - target: zip
       arch:
         - x64
-portable:
-  artifactName: cokelyrics sync-song transcriber portable.exe

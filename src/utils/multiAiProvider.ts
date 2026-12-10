@@ -346,16 +346,7 @@ function extractWhisperHintsFromPrompt(
 ): { promptHint: string; languageHint: string } {
   const raw = String(promptText || '');
   const numbered = Array.from(raw.matchAll(/^\[\d+\]\s+(.+)$/gm)).map((m) => m[1].trim());
-
-  let sampleLyrics = '';
-  if (numbered.length > 0) {
-    sampleLyrics = numbered.slice(0, 6).join(', ');
-  } else {
-    const titleMatch = raw.match(/for\s+"([^"]+)"/i);
-    if (titleMatch && titleMatch[1] && titleMatch[1].toLowerCase() !== 'song') {
-      sampleLyrics = titleMatch[1].trim();
-    }
-  }
+  const sampleLyrics = numbered.slice(0, 6).join(' ');
 
   const combinedText = `${raw}\n${systemInstruction || ''}`;
   const hasJapaneseChars = /[\u3040-\u30ff\u4e00-\u9faf]/.test(sampleLyrics || raw);
@@ -374,8 +365,17 @@ function extractWhisperHintsFromPrompt(
     languageHint = 'en';
   }
 
+  // Never feed Romaji or pre-song lyrics as --prompt prefix (causes intro hallucinations & Romaji garbling with -l ja).
+  // Instead, provide a minimal script style guide matching the target vocal language.
+  const promptHint =
+    languageHint === 'ja'
+      ? '日本語の歌詞。English words verbatim.'
+      : languageHint === 'en'
+        ? 'English song lyrics.'
+        : '';
+
   return {
-    promptHint: sampleLyrics.slice(0, 180),
+    promptHint,
     languageHint,
   };
 }
@@ -528,21 +528,33 @@ function projectWhisperWordsOntoPass2Chunk(
     const wordsArr = Array.isArray(item.w) && item.w.length > 0 ? item.w : ['a'];
     const baseS = Number(item.s) || 0;
     const baseE = Math.max(baseS + 0.25, Number(item.e) || baseS + 2);
+    const prevItemE = itemIdx > 0 ? Number(chunkItems[itemIdx - 1].e) : 0;
     const nextItemS = itemIdx + 1 < chunkItems.length ? Number(chunkItems[itemIdx + 1].s) : Infinity;
 
-    // Match Whisper words strictly inside this line's time window (works for both full-song cached and clip-local audio)
-    const matchedWords = whisper.words.filter((w) => w.end >= baseS - 0.5 && w.start <= baseE + 0.5);
+    const minWinS =
+      itemIdx > 0 && Number.isFinite(prevItemE)
+        ? Math.max(0, baseS - 0.16, (prevItemE + baseS) / 2)
+        : Math.max(0, baseS - 0.2);
+    const maxWinE = Number.isFinite(nextItemS)
+      ? Math.min(baseE + 0.16, Math.max(baseE, (baseE + nextItemS) / 2))
+      : baseE + 0.2;
+
+    // Match Whisper words whose midpoint falls strictly inside this line's non-overlapping boundary window
+    const matchedWords = whisper.words.filter((w) => {
+      const mid = (w.start + w.end) / 2;
+      return mid >= minWinS && mid <= maxWinE;
+    });
 
     let lineS =
       matchedWords.length > 0
-        ? Number(Math.min(baseS + 0.8, Math.max(Math.max(0, baseS - 1.1), matchedWords[0].start)).toFixed(2))
+        ? Number(Math.max(minWinS, Math.min(baseS + 0.22, Math.max(baseS - 0.22, matchedWords[0].start))).toFixed(2))
         : Number(baseS.toFixed(2));
     let lineE =
       matchedWords.length > 0
         ? Number(
             Math.max(
               lineS + 0.25,
-              Math.min(baseE + 1.1, matchedWords[matchedWords.length - 1].end)
+              Math.min(maxWinE, Math.max(baseE - 0.22, Math.min(baseE + 0.22, matchedWords[matchedWords.length - 1].end)))
             ).toFixed(2)
           )
         : Number(baseE.toFixed(2));
@@ -555,7 +567,17 @@ function projectWhisperWordsOntoPass2Chunk(
     const ws: number[] = [];
     const we: number[] = [];
 
-    if (matchedWords.length >= 2) {
+    const distinctWordStarts = new Set(matchedWords.map((mw) => mw.start.toFixed(2))).size;
+    const matchedSpan =
+      matchedWords.length >= 2
+        ? matchedWords[matchedWords.length - 1].end - matchedWords[0].start
+        : 0;
+    const hasReliableWordTiming =
+      matchedWords.length >= 2 &&
+      distinctWordStarts >= 2 &&
+      matchedSpan >= Math.max(0.22, (lineE - lineS) * 0.35);
+
+    if (hasReliableWordTiming) {
       // Interpolate target words monotonically across actual Whisper word checkpoints to keep real vocal rhythm & holds
       const wWeights = matchedWords.map((mw) => Math.max(1, estimateVocalMoraCount(mw.word)));
       const wTotal = wWeights.reduce((a, b) => a + b, 0) || matchedWords.length;
@@ -797,7 +819,7 @@ export async function alignReferenceLinesToWhisperSegments(
     for (let j = 0; j <= M; j++) {
       const cur = dp[i * cols + j];
       if (cur <= NEG_INF / 2) continue;
-      const posPenalty = Math.abs(i / Math.max(1, N) - j / Math.max(1, M)) * 0.14;
+      const posPenalty = Math.abs(i / Math.max(1, N) - j / Math.max(1, M)) * 0.38;
 
       // 1:1
       if (i < N && j < M) {
@@ -820,6 +842,19 @@ export async function alignReferenceLinesToWhisperSegments(
           if (nv > dp[nextIdx]) {
             dp[nextIdx] = nv;
             bt[nextIdx] = 2;
+          }
+        }
+      }
+
+      // 3:1 (1 long Whisper phrase covers 3 rapid ref lines)
+      if (i + 2 < N && j < M) {
+        const comb = simRefToSeg(i, 3, j, 1);
+        if (comb >= 0.34) {
+          const nv = cur + comb * 2.85 - 0.16 - posPenalty;
+          const nextIdx = (i + 3) * cols + (j + 1);
+          if (nv > dp[nextIdx]) {
+            dp[nextIdx] = nv;
+            bt[nextIdx] = 7;
           }
         }
       }
@@ -948,6 +983,21 @@ export async function alignReferenceLinesToWhisperSegments(
       anchorHits++;
       ci -= 1;
       cj -= 3;
+    } else if (op === 7 && ci >= 3 && cj > 0) {
+      const ph = phrases[cj - 1];
+      const m1 = Math.max(1, estimateVocalMoraCount(lineInputs[ci - 3].t));
+      const m2 = Math.max(1, estimateVocalMoraCount(lineInputs[ci - 2].t));
+      const m3 = Math.max(1, estimateVocalMoraCount(lineInputs[ci - 1].t));
+      const mTot = m1 + m2 + m3;
+      const span = Math.max(0.75, ph.end - ph.start);
+      const t1 = Number((ph.start + (m1 / mTot) * span).toFixed(2));
+      const t2 = Number((ph.start + ((m1 + m2) / mTot) * span).toFixed(2));
+      assigned[ci - 3] = { startTime: ph.start, endTime: Math.max(ph.start + 0.22, t1 - 0.03) };
+      assigned[ci - 2] = { startTime: Math.min(t2 - 0.22, t1 + 0.02), endTime: Math.max(t1 + 0.24, t2 - 0.03) };
+      assigned[ci - 1] = { startTime: Math.min(ph.end - 0.22, t2 + 0.02), endTime: ph.end };
+      anchorHits += 3;
+      ci -= 3;
+      cj -= 1;
     } else if (op === 4 && ci > 0) {
       ci -= 1;
     } else if (op === 5 && cj > 0) {
@@ -1126,7 +1176,15 @@ ${JSON.stringify(lineInputs)}`;
           schemaHint,
         });
         if (llmAligned && (llmAligned.startsWith('{') || llmAligned.startsWith('['))) {
-          return llmAligned;
+          try {
+            const parsedLlm = JSON.parse(llmAligned);
+            const arr = Array.isArray(parsedLlm) ? parsedLlm : parsedLlm?.lines;
+            if (Array.isArray(arr) && arr.length >= Math.max(2, Math.floor(lineInputs.length * 0.85))) {
+              return llmAligned;
+            }
+          } catch {
+            // Invalid JSON from companion LLM -> use deterministic phonetic DP below
+          }
         }
       } catch {
         // Fall back to deterministic phonetic DP alignment below

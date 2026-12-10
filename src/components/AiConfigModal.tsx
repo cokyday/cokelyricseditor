@@ -463,6 +463,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({ isOpen, onClose, o
       resetPendingEdits(data);
       setSuccessMsg('Saved to local .env and activated immediately.');
       onConfigSaved?.(data);
+      onClose();
     } catch {
       setErrorMsg('Failed to contact local server while saving settings.');
     } finally {

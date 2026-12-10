@@ -41,23 +41,25 @@ call npm run build:desktop
 if errorlevel 1 goto :err_desktop_build
 
 echo.
-echo [4/4] Mengemas menjadi Windows Portable .exe...
+echo [4/4] Mengemas menjadi Windows 64-bit Portable (.zip + win-unpacked)...
 set "CSC_IDENTITY_AUTO_DISCOVERY=false"
 if exist "node_modules\.bin\electron-builder.cmd" goto :run_local_eb
-call npx --yes electron-builder --config electron-builder.yml --win portable
+call npx --yes electron-builder --config electron-builder.yml --win zip --x64
 if errorlevel 1 goto :err_package_exe
 goto :finish
 
 :run_local_eb
-call "node_modules\.bin\electron-builder.cmd" --config electron-builder.yml --win portable
+call "node_modules\.bin\electron-builder.cmd" --config electron-builder.yml --win zip --x64
 if errorlevel 1 goto :err_package_exe
 
 :finish
-if not exist "dist-desktop\.env" copy ".env.example" "dist-desktop\.env" >nul 2>nul
+if exist "dist-desktop\win-unpacked" if not exist "dist-desktop\win-unpacked\.env" copy ".env.example" "dist-desktop\win-unpacked\.env" >nul 2>nul
 echo.
 echo ============================================================
-echo   SELESAI! File portable ada di folder: dist-desktop\
-echo   Buka .exe lalu isi key AI lewat tombol "API Key" atau file .env
+echo   SELESAI! Hasil build 64-bit ada di folder: dist-desktop\
+echo   - Folder siap pakai (langsung buka cepat): dist-desktop\win-unpacked\
+echo   - Arsip portable (.zip): dist-desktop\cokelyrics sync-song transcriber portable-x64.zip
+echo   Ekstrak .zip lalu jalankan .exe di dalamnya (tanpa loading ekstrak ulang).
 echo ============================================================
 explorer "dist-desktop"
 pause

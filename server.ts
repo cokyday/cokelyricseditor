@@ -2126,8 +2126,8 @@ app.post('/api/transcribe-song', async (req, res) => {
       return res.json(cachedAudio.payload);
     }
 
-    // Compress heavy/uncompressed uploads (>1.2MB or wav/flac/m4a) once to lightweight 48kbps mono MP3 for fast transport
-    if (approxByteLength > 1.2 * 1024 * 1024 || /wav|flac|aiff|ogg/i.test(effectiveMimeType)) {
+    // Compress heavy/uncompressed uploads (>1.2MB or wav/flac/m4a) once to lightweight 32kbps mono MP3 for cloud API transport (skip for local Whisper so vocals stay crisp)
+    if (!isWhisperPrimary && (approxByteLength > 1.2 * 1024 * 1024 || /wav|flac|aiff|ogg/i.test(effectiveMimeType))) {
       const tmpIn = path.join(os.tmpdir(), `up_in_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
       const tmpOut = path.join(os.tmpdir(), `up_out_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.mp3`);
       try {

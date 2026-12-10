@@ -707,7 +707,7 @@ export async function downloadWhisperEngine(
   try {
     const [hardware, releaseRes] = await Promise.all([
       detectPcHardwareProfile(),
-      fetch('https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest', {
+      fetch('https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=20', {
         headers: {
           'User-Agent': 'cokelyrics-sync-studio',
           Accept: 'application/vnd.github+json',
@@ -719,18 +719,42 @@ export async function downloadWhisperEngine(
     if (!releaseRes.ok) {
       throw new Error(`Could not query GitHub Releases (${releaseRes.status})`);
     }
-    const releaseJson: any = await releaseRes.json();
-    const assets: any[] = Array.isArray(releaseJson?.assets) ? releaseJson.assets : [];
+    const releasesPayload: any = await releaseRes.json();
+    const releasesList: any[] = Array.isArray(releasesPayload)
+      ? releasesPayload
+      : releasePayloadValidObj(releasesPayload);
 
-    // 1. Pick guaranteed universal CPU build
-    const cpuAsset =
+    function releasePayloadValidObj(obj: any): any[] {
+      return obj && typeof obj === 'object' ? [obj] : [];
+    }
+
+    const pickCpuAssetFromAssets = (assets: any[]) =>
       assets.find((a) => String(a?.name || '').toLowerCase() === 'whisper-bin-x64.zip') ||
       assets.find((a) => /^whisper-bin-win-x64\.zip$/i.test(String(a?.name || ''))) ||
-      assets.find((a) => /whisper.*bin.*x64\.zip$/i.test(String(a?.name || '')) && !/cublas|blas|vulkan/i.test(String(a?.name || '')));
+      assets.find(
+        (a) =>
+          /whisper.*bin.*x64\.zip$/i.test(String(a?.name || '')) &&
+          !/cublas|cuda|blas|vulkan|opencl|arm64/i.test(String(a?.name || ''))
+      );
 
-    if (!cpuAsset?.browser_download_url || !isAllowedGithubReleaseUrl(cpuAsset.browser_download_url)) {
-      throw new Error('Windows x64 Whisper binary package not found in latest release.');
+    let chosenRelease: any = null;
+    let cpuAsset: any = null;
+    for (const rel of releasesList) {
+      if (rel?.draft) continue;
+      const relAssets: any[] = Array.isArray(rel?.assets) ? rel.assets : [];
+      const found = pickCpuAssetFromAssets(relAssets);
+      if (found?.browser_download_url && isAllowedGithubReleaseUrl(found.browser_download_url)) {
+        chosenRelease = rel;
+        cpuAsset = found;
+        break;
+      }
     }
+
+    if (!cpuAsset?.browser_download_url) {
+      throw new Error('Windows x64 Whisper binary package not found in recent GitHub releases.');
+    }
+
+    const assets: any[] = Array.isArray(chosenRelease?.assets) ? chosenRelease.assets : [];
 
     // 2. Pick optional matching GPU asset if user has NVIDIA CUDA or Vulkan GPU
     let gpuAsset: any = null;
@@ -738,16 +762,29 @@ export async function downloadWhisperEngine(
       const majorVer = (hardware.bestGpu.cudaVersion || '').split('.')[0];
       if (majorVer === '11' || majorVer === '12') {
         gpuAsset = assets.find((a) =>
-          new RegExp(`cublas-${majorVer}.*x64\\.zip$`, 'i').test(String(a?.name || ''))
+          new RegExp(`(?:cuda|cublas)-${majorVer}.*x64\\.zip$`, 'i').test(String(a?.name || '')) &&
+          !/arm64|win32/i.test(String(a?.name || ''))
         );
       }
       if (!gpuAsset) {
         gpuAsset =
-          assets.find((a) => /cublas-12.*x64\.zip$/i.test(String(a?.name || ''))) ||
-          assets.find((a) => /cublas.*x64\.zip$/i.test(String(a?.name || '')));
+          assets.find(
+            (a) =>
+              /(?:cuda|cublas)-12.*x64\.zip$/i.test(String(a?.name || '')) &&
+              !/arm64|win32/i.test(String(a?.name || ''))
+          ) ||
+          assets.find(
+            (a) =>
+              /(?:cuda|cublas).*x64\.zip$/i.test(String(a?.name || '')) &&
+              !/arm64|win32/i.test(String(a?.name || ''))
+          );
       }
     } else if (hardware.recommendedAccelerator === 'vulkan') {
-      gpuAsset = assets.find((a) => /vulkan.*(win.*)?x64\.zip$/i.test(String(a?.name || '')));
+      gpuAsset = assets.find(
+        (a) =>
+          /vulkan.*(?:win.*)?x64\.zip$/i.test(String(a?.name || '')) &&
+          !/arm64|win32/i.test(String(a?.name || ''))
+      );
     }
 
     // Install universal CPU build (serves as standalone & safe fallback)
@@ -1138,10 +1175,33 @@ export async function transcribeWithLocalWhisperCli(params: {
     try {
       fs.writeFileSync(inputFile, audioBuf);
 
-      await execFileAsync(
-        params.ffmpegPath,
-        ['-y', '-i', inputFile, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wavFile]
-      );
+      // Apply vocal-clarity band-pass + dynamic leveling so quiet verses aren't missed and sub-bass kicks don't confuse Whisper
+      try {
+        await execFileAsync(
+          params.ffmpegPath,
+          [
+            '-y',
+            '-i',
+            inputFile,
+            '-af',
+            'highpass=f=90,lowpass=f=7600,dynaudnorm=f=150:g=15',
+            '-ar',
+            '16000',
+            '-ac',
+            '1',
+            '-c:a',
+            'pcm_s16le',
+            wavFile,
+          ],
+          { timeout: 60000 }
+        );
+      } catch {
+        await execFileAsync(
+          params.ffmpegPath,
+          ['-y', '-i', inputFile, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wavFile],
+          { timeout: 60000 }
+        );
+      }
 
       const cpuCount = Math.max(2, Math.min(8, os.cpus().length || 4));
       const cleanPrompt =
@@ -1151,7 +1211,7 @@ export async function transcribeWithLocalWhisperCli(params: {
           ? params.promptHint.trim().slice(0, 200)
           : '';
 
-      const buildCliArgs = (jsonFlag: '-ojf' | '-oj', forceCpuFlag = false) => {
+      const buildCliArgs = (jsonFlag: '-ojf' | '-oj', enhanced: boolean, forceCpuFlag = false) => {
         const args = [
           '-m',
           chosenModel.filePath,
@@ -1165,6 +1225,22 @@ export async function transcribeWithLocalWhisperCli(params: {
           '-of',
           outPrefix,
         ];
+        if (enhanced) {
+          args.push(
+            '-bs',
+            '5',
+            '-mc',
+            '0',
+            '-ml',
+            '42',
+            '-sow',
+            '--suppress-nst',
+            '--entropy-thold',
+            '2.4',
+            '--no-speech-thold',
+            '0.55'
+          );
+        }
         if (forceCpuFlag) {
           args.push('-ng');
         }
@@ -1179,17 +1255,23 @@ export async function transcribeWithLocalWhisperCli(params: {
           cwd: path.dirname(exePath),
           maxBuffer: 32 * 1024 * 1024,
         };
-        try {
-          await execFileAsync(exePath, buildCliArgs('-ojf', forceCpuFlag), execOpts);
-        } catch (ojfErr: any) {
-          if (!fs.existsSync(outJsonFile)) {
-            await execFileAsync(exePath, buildCliArgs('-oj', forceCpuFlag), execOpts);
-          } else {
-            throw ojfErr;
+        const variants: Array<{ jsonFlag: '-ojf' | '-oj'; enhanced: boolean }> = [
+          { jsonFlag: '-ojf', enhanced: true },
+          { jsonFlag: '-ojf', enhanced: false },
+          { jsonFlag: '-oj', enhanced: false },
+        ];
+        let lastRunErr: any = null;
+        for (const v of variants) {
+          try {
+            await execFileAsync(exePath, buildCliArgs(v.jsonFlag, v.enhanced, forceCpuFlag), execOpts);
+            if (fs.existsSync(outJsonFile)) return;
+          } catch (runErr: any) {
+            lastRunErr = runErr;
+            if (fs.existsSync(outJsonFile)) return;
           }
         }
         if (!fs.existsSync(outJsonFile)) {
-          throw new Error('Offline Whisper finished without producing transcription output.');
+          throw lastRunErr || new Error('Offline Whisper finished without producing transcription output.');
         }
       };
 

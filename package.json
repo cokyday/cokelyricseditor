@@ -12,7 +12,8 @@
     "clean": "rm -rf dist dist-electron dist-desktop server.js",
     "lint": "tsc --noEmit",
     "build:desktop": "vite build && node scripts/build-desktop.mjs",
-    "build:exe": "npm run build:desktop && electron-builder --config electron-builder.yml --win portable"
+    "build:exe": "npm run build:desktop && electron-builder --config electron-builder.yml --win zip --x64",
+    "build:zip": "npm run build:desktop && electron-builder --config electron-builder.yml --win zip --x64"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
